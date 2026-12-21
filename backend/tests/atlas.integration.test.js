@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 import app from '../src/app.js';
 import { connectDatabase } from '../src/config/database.js';
 import User from '../src/models/User.js';
+import Cart from '../src/models/Cart.js';
+import Restaurant from '../src/models/Restaurant.js';
+import Dish from '../src/models/Dish.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(here, '../.env'), quiet: true });
@@ -129,6 +132,35 @@ try {
   assert.equal(String(selectedAddress.data.defaultAddressId), secondAddressId);
   console.log('PASS: address creation, editing, and default selection');
 
+  const selectPuneAddress = await jsonRequest(baseUrl, `/api/profile/addresses/${firstAddressId}/default`, {
+    method: 'PUT', token: login.data.token,
+  });
+  assert.equal(selectPuneAddress.status, 200);
+  const catalog = await jsonRequest(baseUrl, '/api/restaurants?availability=true&max_distance_km=1000&max_eta_minutes=10000&sort=eta&limit=100', {
+    token: login.data.token,
+  });
+  assert.equal(catalog.status, 200, 'Atlas-backed restaurant discovery should run');
+  assert.ok(catalog.data.items.length > 0, 'Pune catalog should have eligible restaurants');
+  for (let index = 0; index < catalog.data.items.length; index += 1) {
+    const item = catalog.data.items[index];
+    assert.match(item.id, /^R\d{3}$/);
+    assert.equal(item.is_open, true);
+    assert.ok(Number.isFinite(item.distanceKm) && Number.isInteger(item.travelMinutes) && Number.isInteger(item.etaMinutes));
+    assert.ok(item.etaMinutes >= item.prepMinutes);
+    if (index > 0) assert.ok(catalog.data.items[index - 1].etaMinutes <= item.etaMinutes, 'ETA sort should be ascending');
+  }
+  const nearRestaurants = await jsonRequest(baseUrl, '/api/restaurants?max_distance_km=0&limit=100', { token: login.data.token });
+  assert.equal(nearRestaurants.status, 200);
+  assert.equal(nearRestaurants.data.total, 0, 'distance filter should be applied before results are returned');
+  const catalogMenu = await jsonRequest(baseUrl, `/api/restaurants/${catalog.data.items[0].id}/menu`, { token: login.data.token });
+  assert.equal(catalogMenu.status, 200, 'Atlas-backed menu retrieval should run');
+  for (const dish of catalogMenu.data.items) {
+    assert.ok(['veg', 'egg'].includes(dish.veg_type));
+    assert.ok(!dish.allergens?.includes('soy'));
+    assert.ok(Number.isInteger(dish.etaMinutes));
+  }
+  console.log('PASS: Atlas-backed restaurant filters, profile-safe menus, distance, preparation aggregation, ETA and sorting');
+
   const secondSignupBody = {
     name: 'Twiggy Atlas Second Test', email: `twiggy-atlas-second-${tag}@example.invalid`, password,
     city: 'Delhi',
@@ -182,13 +214,60 @@ try {
   assert.equal(evalStoredTwo.defaultBudget, 1100);
   assert.equal(evalStoredTwo.deliveryAddresses[0].locationSource, 'city_default');
   console.log('PASS: exact eval token response, distinct persisted users, preferences, defaults, and token authentication');
+  const openRestaurants = await Restaurant.find({ city: 'Pune', is_open: true }).lean();
+  let openRestaurant; let eligibleDish;
+  for (const candidate of openRestaurants) {
+    eligibleDish = await Dish.findOne({ restaurant_id: candidate.id, veg_type: { $in: ['veg', 'egg'] }, allergens: { $nin: ['soy'] } }).lean();
+    if (eligibleDish) { openRestaurant = candidate; break; }
+  }
+  assert.ok(openRestaurant && eligibleDish, 'Atlas needs an open Pune restaurant with an eggetarian soy-free dish');
+  const cartRead = await jsonRequest(baseUrl, '/api/cart', { token: login.data.token });
+  assert.equal(cartRead.status, 200); assert.equal(cartRead.data.cart.version, 0);
+  const add = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: login.data.token, body: { dish_id: eligibleDish.id, quantity: 2, version: 0 } });
+  assert.equal(add.status, 200); assert.equal(add.data.cart.total, eligibleDish.price * 2); assert.equal(add.data.cart.version, 1);
+  const priceAttempt = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: login.data.token, body: { dish_id: eligibleDish.id, quantity: 1, version: 1, price: 1 } });
+  assert.equal(priceAttempt.status, 400);
+  const invalidQuantity = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: login.data.token, body: { dish_id: eligibleDish.id, quantity: 1.5, version: 1 } });
+  assert.equal(invalidQuantity.status, 400);
+  const updated = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}`, { method: 'PATCH', token: login.data.token, body: { quantity: 3, version: 1 } });
+  assert.equal(updated.status, 200); assert.equal(updated.data.cart.total, eligibleDish.price * 3);
+  const staleEdit = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}`, { method: 'PATCH', token: login.data.token, body: { quantity: 4, version: 1 } });
+  assert.equal(staleEdit.status, 409);
+  const foreignCart = await jsonRequest(baseUrl, '/api/cart', { token: secondSignup.data.token });
+  assert.equal(foreignCart.data.cart.items.length, 0);
+  const closedRestaurant = await Restaurant.findOne({ city: 'Pune', is_open: false }).lean();
+  if (closedRestaurant) {
+    const secondUser = await User.findById(secondUserId); secondUser.city = 'Pune'; await secondUser.save();
+    const closedDish = await Dish.findOne({ restaurant_id: closedRestaurant.id }).lean();
+    if (closedDish) assert.equal((await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: secondSignup.data.token, body: { dish_id: closedDish.id, quantity: 1, version: 0 } })).status, 409);
+  }
+  const allergyUser = await User.findById(evalUserIdOne); allergyUser.city = 'Pune'; await allergyUser.save();
+  const allergyDish = await Dish.findOne({ restaurant_id: openRestaurant.id, allergens: { $in: ['peanut'] } }).lean();
+  if (allergyDish) assert.equal((await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: evalOne.data.token, body: { dish_id: allergyDish.id, quantity: 1, version: 0 } })).status, 409);
+  const jainUser = await User.findById(evalUserIdOne);
+  jainUser.city = 'Pune'; jainUser.defaultBudget = 1; await jainUser.save();
+  const budgetDish = await Dish.findOne({ restaurant_id: openRestaurant.id, veg_type: 'veg', jain_friendly: true, allergens: { $nin: ['peanut'] } }).lean();
+  if (budgetDish) {
+    const overBudget = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: evalOne.data.token, body: { dish_id: budgetDish.id, quantity: 1, version: 0 } });
+    assert.equal(overBudget.status, 409); assert.equal(overBudget.data.error.code, 'BUDGET_EXCEEDED');
+    jainUser.defaultBudget = 1000; await jainUser.save();
+    const dietDish = await Dish.findOne({ restaurant_id: openRestaurant.id, veg_type: 'nonveg' }).lean();
+    if (dietDish) { const unsafe = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: evalOne.data.token, body: { dish_id: dietDish.id, quantity: 1, version: 0 } }); assert.equal(unsafe.status, 409); assert.equal(unsafe.data.error.code, 'DIET_VIOLATION'); }
+  }
+  const remove = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}?version=2`, { method: 'DELETE', token: login.data.token });
+  assert.equal(remove.status, 200); assert.equal(remove.data.cart.items.length, 0);
+  const clear = await jsonRequest(baseUrl, '/api/cart', { method: 'DELETE', token: login.data.token, body: { version: 3 } });
+  assert.equal(clear.status, 200);
+  await Cart.deleteMany({ userId: { $in: [...createdUserIds] } });
+  console.log('PASS: Atlas cart operations, authoritative pricing, budget/diet/allergen/closed guards, stale versions, and user isolation');
   testSucceeded = true;
 } catch (error) {
-  console.error(`FAIL: Atlas integration test (${error.name ?? 'Error'}). Details withheld to protect configuration and account data.`);
+  console.error(`FAIL: Atlas integration test (${error.name ?? 'Error'}): ${error.message ?? 'No details available.'}`);
   process.exitCode = 1;
 } finally {
   if (createdUserIds.size && mongoose.connection.readyState === 1) {
     try {
+      await Cart.deleteMany({ userId: { $in: [...createdUserIds] } });
       await User.deleteMany({ _id: { $in: [...createdUserIds] } });
       console.log(`CLEANUP: removed ${createdUserIds.size} integration-test user account(s).`);
     } catch {

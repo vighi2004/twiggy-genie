@@ -10,7 +10,7 @@ Official deadline: Sunday, 27 December 2026, 11:59 PM IST (verify on challenge p
 - [x] Verify repository structure, planning documents and supplied dataset.
 - [ ] Implement and verify application modules.
 
-Current task: T03 - Authentication, profiles and eval token (verified against the configured MongoDB Atlas instance; T04 has not started).
+Current task: T05 - Per-user persistent cart and deterministic validations (verified against MongoDB Atlas and regression-tested).
 T00 inspection, T01 backend scaffold and T02 Restaurant/Dish schemas plus idempotent dataset seed are verified. Dataset seeding was run twice and validated against the connected database.
 
 ## 2. Task tracker
@@ -24,8 +24,8 @@ Only mark VERIFIED when relevant checks have actually passed.
 | T01 | Express scaffold, configuration, health endpoint, MongoDB connection | VERIFIED |
 | T02 | MongoDB schemas, indexes, idempotent dataset seeding | VERIFIED |
 | T03 | Authentication, profiles, addresses, preferences and eval token | VERIFIED |
-| T04 | Restaurant discovery, filters, menu, ETA | NOT STARTED |
-| T05 | Per-user cart and validations | NOT STARTED |
+| T04 | Restaurant discovery, filters, menu, ETA | VERIFIED |
+| T05 | Per-user cart and validations | VERIFIED |
 | T06 | Order preview, confirmations, placement, cancellation, status simulator | NOT STARTED |
 | T07 | Python MCP server and eight tools; real client integration tests | NOT STARTED |
 | T08 | LangGraph agent, multi-turn conversation, clarification, confirmation | NOT STARTED |
@@ -52,12 +52,12 @@ Implement safety constraints alongside each relevant feature; T09 verifies and h
 
 ## 4. Latest handoff
 
-- Active task: T03 (in progress)
-- Last completed task: T02 Restaurant/Dish schemas, indexes and idempotent seeding (verified).
-- Changed files in this pass: backend/tests/atlas.integration.test.js, backend/package.json, PROGRESS.md, docs/AI_USAGE_LOG.md.
-- Checks run: `npm run test:atlas` passed against the MongoDB Atlas URI in backend/.env. Verified bcrypt persistence, login/JWT, duplicate and bad-password rejection, protected profile update, address create/edit/default/delete, unauthenticated and cross-user denial, exact evaluation-token response, two distinct persisted evaluation users and working tokens. Script cleaned up all 4 temporary users it created. `npm test` regression suite also passed.
-- Known issues/blockers: none for T03. The Atlas test requires backend/.env with Atlas and JWT settings and performs temporary writes followed by scoped cleanup.
-- Next action: T03 review complete; T04 remains unstarted pending owner direction.
+- Active task: T05 complete and verified; order lifecycle remains unstarted.
+- Last completed task: T05 persistent owner-scoped cart with catalog revalidation, profile safety, server pricing, budget cap, and optimistic version checks.
+- Changed files in this pass: ARCHITECTURE.md, PROGRESS.md, backend/src/app.js, backend/src/models/Cart.js, backend/src/routes/cartRoutes.js, backend/src/services/cartService.js, backend/tests/cartModels.test.js, backend/tests/atlas.integration.test.js, backend/package.json, docs/AI_USAGE_LOG.md.
+- Checks run: `backend/npm test` passed database, catalog, Cart schema, auth/eval, and catalog API tests. `backend/npm run test:atlas` passed existing auth/catalog checks and cart add/update/remove/clear, canonical pricing, supplied-price rejection, invalid quantity, budget, diet, allergen, closed-store, stale-version and cross-user checks; script cleaned all 4 temporary users and their carts. `git diff --check` passed.
+- Known blockers: none for T05. Atlas integration test uses catalog fixtures discovered from the live seeded Atlas database.
+- Next action: owner review; T06 preview/order lifecycle is not implemented.
 - Git commit: Not created.
 
 ## 5. Development log
@@ -72,6 +72,10 @@ Implement safety constraints alongside each relevant feature; T09 verifies and h
 | 2026-12-21 | T03 | Added authenticated profile retrieval/update and owner-scoped address add/edit/delete/default selection, with profile and coordinate validation. T03 remains in progress; evaluation-token creation is pending. | `npm test` passed authentication, profile/address validation, and cross-user checks using in-process model stubs; database and catalog regressions passed. `npm audit` found 0 vulnerabilities. Prior four audit findings did not reproduce; no dependency changes needed. | - |
 | 2026-12-21 | T03 | Added public `POST /api/eval/token`, fresh non-login eval identities, saved diet/allergens/city/budget, and selected synthetic city-centre default addresses labelled `city_default`. | `npm test` passed invalid profiles, all four diets, exact token-only response, token use through `GET /api/auth/me`, fresh identity creation, persisted profile/default-address values and isolation. Uses an in-process model stub; Atlas persistence is unverified, so T03 remains in progress. | - |
 | 2026-12-21 | T03 | Added repeatable `npm run test:atlas` integration coverage using actual backend/.env Atlas and JWT configuration; no implementation bug found. | Atlas run passed all auth/profile/address/eval checks and removed 4 test-created users by captured IDs. `npm test` regression suite passed. T03 VERIFIED. | - |
+| 2026-12-21 | T04 | Added authenticated restaurant search/detail and menu APIs with bounded pagination, strict filters, original catalog IDs, and profile-based eligible dish checks; ETA excluded from this pass. | `npm test` passed all backend checks, including stub-backed catalog HTTP tests for safe filtering, unknown allergen tags, invalid inputs and missing IDs. Atlas catalog query execution not run. T04 remains IN PROGRESS. | - |
+| 2026-12-21 | T04 | Added Haversine distance and simulated ETA (20 km/h) from the selected default address; restaurant ETA uses the minimum preparation time among profile-eligible dishes. Distance/ETA filters run before pagination, with distance/ETA sorting and nulls for unknown coordinates. | `npm test` passed database, catalog model, auth/eval and catalog API tests, including distance calculation, travel/prep ETA, exact ETA boundary, sorting, missing coordinates and combined filters. Atlas catalog query execution not run; T04 remains IN PROGRESS. | - |
+| 2026-12-21 | T04 | Added live Atlas catalog integration assertions for discovery, menu, profile constraints, selected address, distance, prep aggregation, ETA filtering/sorting and temporary-user cleanup. | `npm run test:atlas` passed all auth/profile/eval and T04 catalog integration checks; removed 4 temporary users. `npm test` also passed. T04 VERIFIED. | - |
+| 2026-12-21 | T05 | Added unique per-user Cart model, authenticated cart routes and reusable service operations. Canonical catalog prices and current profile rules are rechecked; cart mutations require the current version and enforce one restaurant, open status, city, diet/Jain/allergen rules, quantity 1–99 and profile budget. Updated the architecture quantity/version contract. | `backend/npm test` passed including Cart schema validation. `backend/npm run test:atlas` passed API operations and price, budget, diet, allergen, closed restaurant, concurrency-version and isolation checks against the configured Atlas database; 4 temporary users and tracked carts were removed. T05 VERIFIED. | - |
 
 Append a short row after every implementation task. Keep exact commands and outcomes when useful; distinguish passed, failed and not run.
 
