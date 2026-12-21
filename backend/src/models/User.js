@@ -26,6 +26,7 @@ const userSchema = new mongoose.Schema({
   deliveryAddresses: { type: [addressSchema], default: [] },
   defaultAddressId: { type: mongoose.Schema.Types.ObjectId, default: null },
   defaultBudget: { type: Number, required: true, min: 1, max: 100000, default: 500 },
+  profileVersion: { type: Number, required: true, min: 0, default: 0, validate: Number.isInteger },
   accountType: { type: String, enum: ['normal', 'eval'], default: 'normal', required: true, index: true },
 }, { timestamps: true, strict: 'throw' });
 

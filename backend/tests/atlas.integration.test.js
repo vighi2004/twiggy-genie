@@ -12,6 +12,9 @@ import User from '../src/models/User.js';
 import Cart from '../src/models/Cart.js';
 import Restaurant from '../src/models/Restaurant.js';
 import Dish from '../src/models/Dish.js';
+import Confirmation from '../src/models/Confirmation.js';
+import Order from '../src/models/Order.js';
+import { placeOrder } from '../src/services/orderPreviewService.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(here, '../.env'), quiet: true });
@@ -51,7 +54,7 @@ try {
     server.once('listening', resolve);
     server.once('error', reject);
   });
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  let baseUrl = `http://127.0.0.1:${server.address().port}`;
   const tag = randomUUID();
   const password = randomBytes(24).toString('base64url');
   const signupBody = {
@@ -258,15 +261,127 @@ try {
   assert.equal(remove.status, 200); assert.equal(remove.data.cart.items.length, 0);
   const clear = await jsonRequest(baseUrl, '/api/cart', { method: 'DELETE', token: login.data.token, body: { version: 3 } });
   assert.equal(clear.status, 200);
+  await Promise.all([Confirmation.init(), Order.init()]);
+  const confirmationIndexes = await Confirmation.collection.indexes();
+  const orderIndexes = await Order.collection.indexes();
+  assert.ok(confirmationIndexes.some((index) => index.key.id === 1 && index.unique), 'confirmation ID index must be unique');
+  assert.ok(confirmationIndexes.some((index) => index.key.expiresAt === 1 && index.expireAfterSeconds === 0), 'confirmation TTL index must exist');
+  assert.ok(orderIndexes.some((index) => index.key.confirmationId === 1 && index.unique), 'order confirmation ID index must be unique');
+
+  const checkoutUser = await jsonRequest(baseUrl, '/api/eval/token', { method: 'POST', body: { diet: 'nonveg', allergens: [], city: 'Mumbai', budget: 100000 } });
+  assert.equal(checkoutUser.status, 200); const checkoutUserId = rememberTokenUser(checkoutUser.data.token);
+  const foreignCheckout = await jsonRequest(baseUrl, '/api/eval/token', { method: 'POST', body: { diet: 'nonveg', allergens: [], city: 'Mumbai', budget: 100000 } });
+  assert.equal(foreignCheckout.status, 200); rememberTokenUser(foreignCheckout.data.token);
+  const checkoutRestaurant = await Restaurant.findOne({ city: 'Mumbai', is_open: true }).lean();
+  const checkoutDish = await Dish.findOne({ restaurant_id: checkoutRestaurant.id, price: { $gte: 30, $lte: 1000 } }).lean();
+  assert.ok(checkoutDish, 'Atlas must contain a reasonably priced dish for placement integration coverage');
+  let checkoutCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
+  const checkoutAdd = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: checkoutUser.data.token, body: { dish_id: checkoutDish.id, quantity: 1, version: checkoutCart.version } });
+  assert.equal(checkoutAdd.status, 200);
+  const preview = await jsonRequest(baseUrl, '/api/orders/preview', { method: 'POST', token: checkoutUser.data.token, body: {} });
+  assert.equal(preview.status, 200); const confirmationId = preview.data.preview.confirmation_id;
+  const persistedConfirmation = await Confirmation.findOne({ id: confirmationId, userId: checkoutUserId }).lean();
+  assert.ok(persistedConfirmation); assert.equal(persistedConfirmation.snapshotHash.length, 64);
+  const foreignPreview = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: foreignCheckout.data.token, body: { confirmation_id: confirmationId } });
+  assert.equal(foreignPreview.status, 404); assert.equal(foreignPreview.data.error.code, 'CONFIRMATION_NOT_FOUND');
+  const concurrentPlaces = await Promise.all([
+    jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: confirmationId } }),
+    jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: confirmationId } }),
+  ]);
+  assert.equal(concurrentPlaces.filter((result) => result.status === 201).length, 1, 'only one concurrent placement should succeed');
+  assert.equal(concurrentPlaces.filter((result) => result.status === 409).length, 1, 'concurrent replay should conflict');
+  assert.equal(await Order.countDocuments({ confirmationId }), 1); assert.ok((await Confirmation.findOne({ id: confirmationId })).consumedAt);
+  const firstOrderId = concurrentPlaces.find((result) => result.status === 201).data.order.order_id;
+  const ownerHistory = await jsonRequest(baseUrl, '/api/orders', { token: checkoutUser.data.token });
+  assert.equal(ownerHistory.status, 200); assert.ok(ownerHistory.data.orders.some((order) => order.order_id === firstOrderId));
+  const foreignDetail = await jsonRequest(baseUrl, `/api/orders/${firstOrderId}`, { token: foreignCheckout.data.token });
+  assert.equal(foreignDetail.status, 404); assert.equal(foreignDetail.data.error.code, 'ORDER_NOT_FOUND');
+  const ownerDetail = await jsonRequest(baseUrl, `/api/orders/${firstOrderId}`, { token: checkoutUser.data.token });
+  assert.equal(ownerDetail.status, 200); assert.equal(ownerDetail.data.order.items[0].unit_price, checkoutDish.price);
+  const initialTracking = await jsonRequest(baseUrl, `/api/orders/${firstOrderId}/track`, { token: checkoutUser.data.token });
+  assert.equal(initialTracking.status, 200); assert.equal(initialTracking.data.tracking.simulated_delivery, true);
+  const earlyCancel = await jsonRequest(baseUrl, `/api/orders/${firstOrderId}/cancel`, { method: 'POST', token: checkoutUser.data.token, body: {} });
+  assert.equal(earlyCancel.status, 200); assert.equal(earlyCancel.data.order.status, 'CANCELLED');
+  const repeatedCancel = await jsonRequest(baseUrl, `/api/orders/${firstOrderId}/cancel`, { method: 'POST', token: checkoutUser.data.token, body: {} });
+  assert.equal(repeatedCancel.status, 409); assert.equal(repeatedCancel.data.error.code, 'ORDER_TERMINAL');
+  checkoutCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart; assert.equal(checkoutCart.items.length, 0);
+
+  const highAdd = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: checkoutUser.data.token, body: { dish_id: checkoutDish.id, quantity: 99, version: checkoutCart.version } }); assert.equal(highAdd.status, 200);
+  const highPreview = await jsonRequest(baseUrl, '/api/orders/preview', { method: 'POST', token: checkoutUser.data.token, body: {} });
+  assert.equal(highPreview.status, 200); assert.equal(highPreview.data.preview.additional_approval_required, true);
+  const highId = highPreview.data.preview.confirmation_id;
+  const blockedHigh = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: highId } });
+  assert.equal(blockedHigh.status, 409); assert.equal(blockedHigh.data.error.code, 'HIGH_VALUE_APPROVAL_REQUIRED');
+  const approvedHigh = await jsonRequest(baseUrl, `/api/orders/confirmations/${highId}/approve-high-value`, { method: 'POST', token: checkoutUser.data.token, body: {} });
+  assert.equal(approvedHigh.status, 200); assert.ok((await Confirmation.findOne({ id: highId })).highValueApprovedAt);
+  const placedHigh = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: highId } });
+  assert.equal(placedHigh.status, 201); assert.equal(placedHigh.data.order.total, checkoutDish.price * 99);
+  const deliveredId = placedHigh.data.order.order_id;
+  await Order.collection.updateOne({ _id: new mongoose.Types.ObjectId(deliveredId), userId: new mongoose.Types.ObjectId(checkoutUserId) }, { $set: { 'statusSchedule.acceptedAt': new Date(0), 'statusSchedule.preparingAt': new Date(1), 'statusSchedule.outForDeliveryAt': new Date(2), 'statusSchedule.deliveredAt': new Date(3) } });
+  await new Promise((resolve) => server.close(resolve));
+  server = app.listen(0); await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const deliveredTracking = await jsonRequest(baseUrl, `/api/orders/${deliveredId}/track`, { token: checkoutUser.data.token });
+  assert.equal(deliveredTracking.status, 200); assert.equal(deliveredTracking.data.tracking.status, 'DELIVERED');
+  const persistedDelivered = await Order.findById(deliveredId).lean();
+  assert.deepEqual(persistedDelivered.statusHistory.map((event) => event.status), ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']);
+  assert.equal((await jsonRequest(baseUrl, `/api/orders/${deliveredId}/cancel`, { method: 'POST', token: checkoutUser.data.token, body: {} })).data.error.code, 'ORDER_TERMINAL');
+  // A second request observes the persisted terminal state, independent of in-memory timers.
+  assert.equal((await jsonRequest(baseUrl, `/api/orders/${deliveredId}/track`, { token: checkoutUser.data.token })).data.tracking.status, 'DELIVERED');
+
+  checkoutCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
+  assert.equal((await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: checkoutUser.data.token, body: { dish_id: checkoutDish.id, quantity: 1, version: checkoutCart.version } })).status, 200);
+  const dispatchPreview = await jsonRequest(baseUrl, '/api/orders/preview', { method: 'POST', token: checkoutUser.data.token, body: {} });
+  assert.equal(dispatchPreview.status, 200);
+  const dispatchPlace = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: dispatchPreview.data.preview.confirmation_id } });
+  assert.equal(dispatchPlace.status, 201);
+  const dispatchId = dispatchPlace.data.order.order_id;
+  await Order.collection.updateOne({ _id: new mongoose.Types.ObjectId(dispatchId), userId: new mongoose.Types.ObjectId(checkoutUserId) }, { $set: { 'statusSchedule.acceptedAt': new Date(0), 'statusSchedule.preparingAt': new Date(1), 'statusSchedule.outForDeliveryAt': new Date(2), 'statusSchedule.deliveredAt': new Date(Date.now() + 60000) } });
+  const concurrentLifecycle = await Promise.all([
+    jsonRequest(baseUrl, `/api/orders/${dispatchId}/track`, { token: checkoutUser.data.token }),
+    jsonRequest(baseUrl, `/api/orders/${dispatchId}/cancel`, { method: 'POST', token: checkoutUser.data.token, body: {} }),
+  ]);
+  const dispatchState = await Order.findById(dispatchId).lean();
+  assert.equal(dispatchState.status, 'OUT_FOR_DELIVERY');
+  assert.equal(dispatchState.statusHistory.filter((entry) => entry.status === 'OUT_FOR_DELIVERY').length, 1, 'race cannot duplicate a lifecycle transition');
+  assert.equal(concurrentLifecycle.some((result) => result.status === 200), true);
+  assert.equal(concurrentLifecycle.some((result) => result.status === 409), true, 'cancellation racing dispatch must be denied');
+
+  checkoutCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
+  assert.equal((await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: checkoutUser.data.token, body: { dish_id: checkoutDish.id, quantity: 1, version: checkoutCart.version } })).status, 200);
+  const stalePreview = await jsonRequest(baseUrl, '/api/orders/preview', { method: 'POST', token: checkoutUser.data.token, body: {} }); assert.equal(stalePreview.status, 200);
+  const changedCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
+  assert.equal((await jsonRequest(baseUrl, `/api/cart/items/${checkoutDish.id}`, { method: 'PATCH', token: checkoutUser.data.token, body: { quantity: 2, version: changedCart.version } })).status, 200);
+  const stalePlace = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: stalePreview.data.preview.confirmation_id } });
+  assert.equal(stalePlace.status, 409); assert.equal(stalePlace.data.error.code, 'CONFIRMATION_STALE');
+
+  checkoutCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
+  assert.equal((await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: checkoutUser.data.token, body: { dish_id: checkoutDish.id, quantity: 1, version: checkoutCart.version } })).status, 200);
+  const rollbackPreview = await jsonRequest(baseUrl, '/api/orders/preview', { method: 'POST', token: checkoutUser.data.token, body: {} }); assert.equal(rollbackPreview.status, 200);
+  const rollbackId = rollbackPreview.data.preview.confirmation_id; const rollbackVersion = rollbackPreview.data.preview.cart_version;
+  const realOrderCreate = Order.create; Order.create = async () => { throw new Error('test order insert failure'); };
+  const rollbackResult = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: rollbackId } });
+  Order.create = realOrderCreate;
+  assert.equal(rollbackResult.status, 500); assert.equal((await Confirmation.findOne({ id: rollbackId })).consumedAt, null);
+  const rollbackCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
+  assert.equal(rollbackCart.version, rollbackVersion); assert.equal(rollbackCart.items.length, 1);
+  const expirationClock = new Date(Date.now() + 6 * 60 * 1000);
+  await assert.rejects(placeOrder(await User.findById(checkoutUserId), rollbackId, expirationClock), (error) => error.code === 'CONFIRMATION_EXPIRED');
+  console.log('PASS: Atlas preview indexes/persistence, concurrent placement, ownership, high-value approval, stale/expired rejection and rollback');
+  await Order.deleteMany({ userId: { $in: [...createdUserIds] } });
+  await Confirmation.deleteMany({ userId: { $in: [...createdUserIds] } });
   await Cart.deleteMany({ userId: { $in: [...createdUserIds] } });
   console.log('PASS: Atlas cart operations, authoritative pricing, budget/diet/allergen/closed guards, stale versions, and user isolation');
   testSucceeded = true;
 } catch (error) {
   console.error(`FAIL: Atlas integration test (${error.name ?? 'Error'}): ${error.message ?? 'No details available.'}`);
+  console.error(error.stack);
   process.exitCode = 1;
 } finally {
   if (createdUserIds.size && mongoose.connection.readyState === 1) {
     try {
+      await Order.deleteMany({ userId: { $in: [...createdUserIds] } });
+      await Confirmation.deleteMany({ userId: { $in: [...createdUserIds] } });
       await Cart.deleteMany({ userId: { $in: [...createdUserIds] } });
       await User.deleteMany({ _id: { $in: [...createdUserIds] } });
       console.log(`CLEANUP: removed ${createdUserIds.size} integration-test user account(s).`);

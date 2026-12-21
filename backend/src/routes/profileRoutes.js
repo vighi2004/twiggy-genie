@@ -63,6 +63,7 @@ router.get('/', (request, response) => response.json({ user: request.user }));
 router.patch('/', async (request, response, next) => {
   try {
     Object.assign(request.user, validateProfilePatch(request.body));
+    request.user.profileVersion = (request.user.profileVersion ?? 0) + 1;
     await request.user.save();
     return response.json({ user: request.user });
   } catch (error) {
@@ -77,6 +78,7 @@ router.post('/addresses', async (request, response, next) => {
     const address = user.deliveryAddresses.create(validateAddress(request.body));
     user.deliveryAddresses.push(address);
     if (!user.defaultAddressId) user.defaultAddressId = address._id;
+    user.profileVersion = (user.profileVersion ?? 0) + 1;
     await user.save();
     return response.status(201).json({ address, defaultAddressId: user.defaultAddressId });
   } catch (error) {
@@ -90,6 +92,7 @@ router.patch('/addresses/:addressId', async (request, response, next) => {
     const address = user.deliveryAddresses.id(request.params.addressId);
     if (!address) return response.status(404).json({ error: { code: 'ADDRESS_NOT_FOUND', message: 'Delivery address was not found.' } });
     address.set(validateAddress(request.body, true));
+    user.profileVersion = (user.profileVersion ?? 0) + 1;
     await user.save();
     return response.json({ address, defaultAddressId: user.defaultAddressId });
   } catch (error) {
@@ -104,6 +107,7 @@ router.delete('/addresses/:addressId', async (request, response, next) => {
     if (!address) return response.status(404).json({ error: { code: 'ADDRESS_NOT_FOUND', message: 'Delivery address was not found.' } });
     user.deliveryAddresses.pull(address._id);
     if (String(user.defaultAddressId) === String(address._id)) user.defaultAddressId = user.deliveryAddresses[0]?._id ?? null;
+    user.profileVersion = (user.profileVersion ?? 0) + 1;
     await user.save();
     return response.json({ defaultAddressId: user.defaultAddressId });
   } catch (error) {
@@ -117,6 +121,7 @@ router.put('/addresses/:addressId/default', async (request, response, next) => {
     const address = user.deliveryAddresses.id(request.params.addressId);
     if (!address) return response.status(404).json({ error: { code: 'ADDRESS_NOT_FOUND', message: 'Delivery address was not found.' } });
     user.defaultAddressId = address._id;
+    user.profileVersion = (user.profileVersion ?? 0) + 1;
     await user.save();
     return response.json({ defaultAddressId: user.defaultAddressId });
   } catch (error) {

@@ -10,7 +10,7 @@ Official deadline: Sunday, 27 December 2026, 11:59 PM IST (verify on challenge p
 - [x] Verify repository structure, planning documents and supplied dataset.
 - [ ] Implement and verify application modules.
 
-Current task: T05 - Per-user persistent cart and deterministic validations (verified against MongoDB Atlas and regression-tested).
+Current task: T06 - Preview, placement, order history/detail/tracking, simulated lifecycle and cancellation are implemented and regression-tested.
 T00 inspection, T01 backend scaffold and T02 Restaurant/Dish schemas plus idempotent dataset seed are verified. Dataset seeding was run twice and validated against the connected database.
 
 ## 2. Task tracker
@@ -26,7 +26,7 @@ Only mark VERIFIED when relevant checks have actually passed.
 | T03 | Authentication, profiles, addresses, preferences and eval token | VERIFIED |
 | T04 | Restaurant discovery, filters, menu, ETA | VERIFIED |
 | T05 | Per-user cart and validations | VERIFIED |
-| T06 | Order preview, confirmations, placement, cancellation, status simulator | NOT STARTED |
+| T06 | Order preview, confirmations, placement, cancellation, status simulator | VERIFIED |
 | T07 | Python MCP server and eight tools; real client integration tests | NOT STARTED |
 | T08 | LangGraph agent, multi-turn conversation, clarification, confirmation | NOT STARTED |
 | T09 | End-to-end guardrail tests, injection resistance and security hardening | NOT STARTED |
@@ -52,12 +52,12 @@ Implement safety constraints alongside each relevant feature; T09 verifies and h
 
 ## 4. Latest handoff
 
-- Active task: T05 complete and verified; order lifecycle remains unstarted.
-- Last completed task: T05 persistent owner-scoped cart with catalog revalidation, profile safety, server pricing, budget cap, and optimistic version checks.
-- Changed files in this pass: ARCHITECTURE.md, PROGRESS.md, backend/src/app.js, backend/src/models/Cart.js, backend/src/routes/cartRoutes.js, backend/src/services/cartService.js, backend/tests/cartModels.test.js, backend/tests/atlas.integration.test.js, backend/package.json, docs/AI_USAGE_LOG.md.
-- Checks run: `backend/npm test` passed database, catalog, Cart schema, auth/eval, and catalog API tests. `backend/npm run test:atlas` passed existing auth/catalog checks and cart add/update/remove/clear, canonical pricing, supplied-price rejection, invalid quantity, budget, diet, allergen, closed-store, stale-version and cross-user checks; script cleaned all 4 temporary users and their carts. `git diff --check` passed.
-- Known blockers: none for T05. Atlas integration test uses catalog fixtures discovered from the live seeded Atlas database.
-- Next action: owner review; T06 preview/order lifecycle is not implemented.
+- Active task: T06 complete and verified against unit and Atlas integration tests.
+- Last completed task: T06 order preview, placement, owner-scoped history/detail/tracking, persisted simulated progression and cancellation. Historical item, price and address snapshots remain immutable; no real delivery is claimed.
+- Changed files in this pass: ARCHITECTURE.md, PROGRESS.md, backend/src/models/Order.js, backend/src/routes/orderRoutes.js, backend/src/services/orderLifecycleService.js, backend/src/services/orderPreviewService.js, backend/tests/orderLifecycle.test.js, backend/tests/atlas.integration.test.js, backend/package.json, docs/AI_USAGE_LOG.md.
+- Checks run: `backend/npm test` passed all database, catalog, cart, preview, placement, lifecycle, auth/eval and API regressions. `backend/npm run test:atlas` passed confirmation/order index and persistence checks, concurrent placement, approval, stale/expiry/rollback, owner-scoped history/detail/tracking, cancellation, full status progression, terminal behavior, and transition/cancellation race assertions. Atlas integration restarted the HTTP listener before progressing a persisted order and cleaned all 6 temporary users and their associated orders, confirmations and carts. `git diff --check` passed.
+- Known blockers: none for T06 in the tested Atlas environment. Status progression is read-driven: due stages persist when history/tracking is read, without a background scheduler or live SSE. This matches the architecture's read-time computation option.
+- Next action: owner review; proceed to T07 MCP when authorized.
 - Git commit: Not created.
 
 ## 5. Development log
@@ -76,6 +76,9 @@ Implement safety constraints alongside each relevant feature; T09 verifies and h
 | 2026-12-21 | T04 | Added Haversine distance and simulated ETA (20 km/h) from the selected default address; restaurant ETA uses the minimum preparation time among profile-eligible dishes. Distance/ETA filters run before pagination, with distance/ETA sorting and nulls for unknown coordinates. | `npm test` passed database, catalog model, auth/eval and catalog API tests, including distance calculation, travel/prep ETA, exact ETA boundary, sorting, missing coordinates and combined filters. Atlas catalog query execution not run; T04 remains IN PROGRESS. | - |
 | 2026-12-21 | T04 | Added live Atlas catalog integration assertions for discovery, menu, profile constraints, selected address, distance, prep aggregation, ETA filtering/sorting and temporary-user cleanup. | `npm run test:atlas` passed all auth/profile/eval and T04 catalog integration checks; removed 4 temporary users. `npm test` also passed. T04 VERIFIED. | - |
 | 2026-12-21 | T05 | Added unique per-user Cart model, authenticated cart routes and reusable service operations. Canonical catalog prices and current profile rules are rechecked; cart mutations require the current version and enforce one restaurant, open status, city, diet/Jain/allergen rules, quantity 1–99 and profile budget. Updated the architecture quantity/version contract. | `backend/npm test` passed including Cart schema validation. `backend/npm run test:atlas` passed API operations and price, budget, diet, allergen, closed restaurant, concurrency-version and isolation checks against the configured Atlas database; 4 temporary users and tracked carts were removed. T05 VERIFIED. | - |
+| 2026-12-21 | T06 preview slice | Added owner-scoped Order and Confirmation schemas; a protected preview revalidates cart, restaurant, address, diet/allergens, budget and catalog prices, calculates ETA from selected dishes, saves a five-minute high-entropy snapshot-bound confirmation, and flags totals above ₹2,000. Profile mutations now increment `profileVersion`. T06 remains IN PROGRESS; placement/lifecycle are not implemented. | `backend/npm test` passed all suites, including preview validation, owner isolation, binding/hash, expiry boundary, selected-item ETA, authoritative price and high-value checks. `backend/npm run test:atlas` passed existing auth/catalog/cart regressions and cleaned 4 temporary users. No Atlas preview writes run. | - |
+| 2026-12-21 | T06 placement and high-value approval | Added separate authenticated high-value approval persistence and transaction-backed placement. Placement checks owner, expiry, one-use state, cart/profile versions, exact current snapshot, catalog availability/prices/eligibility, address and budget; atomically creates a `PLACED` order, consumes confirmation and clears/increments the cart. Updated the architecture API contract. T06 remains IN PROGRESS. | `backend/npm test` passed unit/model/API regressions including success, replay, stale/expired/foreign, approval and simulated rollback. `backend/npm run test:atlas` passed persistence/index, concurrent placement (one success), replay, cross-user, high-value approval, stale/expiry and rollback assertions; cleaned 6 temporary users and associated order/confirmation/cart records. No cancellation/status simulation, MCP or agent added. | - |
+| 2026-12-21 | T06 lifecycle completion | Added owner-scoped history, detail, tracking and cancellation services/routes. Orders persist immutable ETA-derived lifecycle milestones; reads conditionally persist every due transition and cancellation is allowed only before `OUT_FOR_DELIVERY`. `CANCELLED` and `DELIVERED` remain terminal; API explicitly labels delivery simulation. Updated architecture intervals and endpoints. T06 VERIFIED. | `backend/npm test` passed lifecycle progression, history, owner isolation, valid/invalid cancellation, terminal state, duplicate-transition and race tests. `backend/npm run test:atlas` passed real history/detail/tracking/cancellation, all four persisted status transitions, terminal checks, concurrent dispatch/cancel and repeated reads after HTTP listener restart; existing commerce regressions passed, and test records were cleaned. `git diff --check` passed. No MCP, agent, frontend or SSE implemented. | - |
 
 Append a short row after every implementation task. Keep exact commands and outcomes when useful; distinguish passed, failed and not run.
 

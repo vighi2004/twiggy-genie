@@ -7,6 +7,7 @@ import profileRoutes from './routes/profileRoutes.js';
 import evalRoutes from './routes/evalRoutes.js';
 import restaurantRoutes from './routes/restaurantRoutes.js';
 import cartRoutes from './routes/cartRoutes.js';
+import orderRoutes from './routes/orderRoutes.js';
 
 const app = express();
 
@@ -23,6 +24,7 @@ app.use('/api/profile', profileRoutes);
 app.use('/api/eval', evalRoutes);
 app.use('/api/restaurants', restaurantRoutes);
 app.use('/api/cart', cartRoutes);
+app.use('/api/orders', orderRoutes);
 app.use(notFound);
 app.use(errorHandler);
 
