@@ -2,6 +2,9 @@ import cors from 'cors';
 import express from 'express';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 import healthRoutes from './routes/healthRoutes.js';
+import authRoutes from './routes/authRoutes.js';
+import profileRoutes from './routes/profileRoutes.js';
+import evalRoutes from './routes/evalRoutes.js';
 
 const app = express();
 
@@ -13,6 +16,9 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
 app.use(cors({ origin: allowedOrigins.length ? allowedOrigins : false }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/health', healthRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/profile', profileRoutes);
+app.use('/api/eval', evalRoutes);
 app.use(notFound);
 app.use(errorHandler);
 

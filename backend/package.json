@@ -6,13 +6,16 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node tests/database.test.js && node tests/catalogModels.test.js",
+    "test": "node tests/database.test.js && node tests/catalogModels.test.js && node tests/auth.test.js",
+    "test:atlas": "node tests/atlas.integration.test.js",
     "seed": "node scripts/seed.js"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.3",
     "mongoose": "^8.9.5"
   },
   "devDependencies": {
