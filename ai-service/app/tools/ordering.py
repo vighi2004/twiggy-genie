@@ -279,6 +279,49 @@ async def view_cart() -> CartToolOutput:
         return _cart_error("INVALID_BACKEND_RESPONSE", "The cart API returned an invalid response.")
 
 
+async def _cart_mutation(method: str, path: str, body: dict | None = None, params: dict | None = None) -> CartToolOutput:
+    try:
+        result = await backend_request(method, path, json=body, params=params)
+        return CartToolOutput(cart=_cart_summary(result["cart"]))
+    except BackendApiError as error:
+        return _cart_error(error.code, error.message)
+    except (KeyError, TypeError, ValueError):
+        return _cart_error("INVALID_BACKEND_RESPONSE", "The cart API returned an invalid response.")
+
+
+@mcp_server.tool(name="update_cart_quantity", description="Set a cart line to an exact quantity using its canonical dish ID. This is a protected, single-attempt mutation.", structured_output=True)
+async def update_cart_quantity(dish_id: str, quantity: StrictInt) -> CartToolOutput:
+    if not DISH_ID_PATTERN.fullmatch(dish_id) or not 1 <= quantity <= 99:
+        return _cart_error("INVALID_INPUT", "Provide a canonical dish ID and quantity from 1 to 99.")
+    current = await view_cart()
+    if current.error:
+        return current
+    return await _cart_mutation("PATCH", f"/api/cart/items/{dish_id}", {"quantity": quantity, "version": current.cart.version})
+
+
+@mcp_server.tool(name="remove_cart_item", description="Remove one cart line by canonical dish ID. This is a protected, single-attempt mutation.", structured_output=True)
+async def remove_cart_item(dish_id: str) -> CartToolOutput:
+    if not DISH_ID_PATTERN.fullmatch(dish_id):
+        return _cart_error("INVALID_DISH_ID", "dish_id must use the original D#### format.")
+    current = await view_cart()
+    if current.error:
+        return current
+    return await _cart_mutation("DELETE", f"/api/cart/items/{dish_id}", params={"version": current.cart.version})
+
+
+@mcp_server.tool(name="replace_cart_item", description="Atomically replace one cart line with a canonical dish ID, preserving the original if any replacement check fails. Replacement must remain at the same restaurant.", structured_output=True)
+async def replace_cart_item(old_dish_id: str, new_dish_id: str, quantity: StrictInt = 1) -> CartToolOutput:
+    if not DISH_ID_PATTERN.fullmatch(old_dish_id) or not DISH_ID_PATTERN.fullmatch(new_dish_id) or not 1 <= quantity <= 99:
+        return _cart_error("INVALID_INPUT", "Provide canonical dish IDs and quantity from 1 to 99.")
+    current = await view_cart()
+    if current.error:
+        return current
+    return await _cart_mutation("POST", "/api/cart/items/replace", {
+        "old_dish_id": old_dish_id, "new_dish_id": new_dish_id,
+        "quantity": quantity, "version": current.cart.version,
+    })
+
+
 @mcp_server.tool(
     name="preview_order",
     description=(

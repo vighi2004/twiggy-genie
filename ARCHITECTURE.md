@@ -39,7 +39,9 @@ flowchart TD
     H --> DB
 ```
 
-Python may persist conversations/checkpoints in a dedicated MongoDB collection/database via its own scoped credential, or through owner-scoped internal persistence API. It MUST NOT directly modify commerce collections. Node is the source of truth for prices, availability, diet, allergens, budget, cart, confirmation and orders. External agent and Genie must go through the same tool adapters and REST rules, not duplicate business logic.
+Python conversation state uses the LangGraph MongoDB checkpointer in a dedicated `twiggy_agent_memory` database, through `AGENT_CHECKPOINT_MONGODB_URI` and a least-privilege credential scoped to that database. It MUST NOT use Commerce's `MONGODB_URI` or write commerce collections. Checkpoint thread IDs are derived from authenticated owner ID plus server-generated UUID, and the stored owner is checked before each resume/reset. When the dedicated URI is absent, local development uses LangGraph `InMemorySaver`; conversation history then ends with the process and is not durable. Node remains authoritative for current prices, availability, diet, allergens, budget, cart, confirmation and orders. Conversation memory stores canonical references only and current catalog claims must be re-read through the authenticated MCP tools.
+
+Conversation checkpoints retain messages, the selected restaurant/dish IDs, a bounded non-authoritative summary of trimmed user requests, owner/conversation IDs and per-turn state. The history budget trims oldest complete message groups; assistant tool-call messages remain with all matching `ToolMessage`s. Active structured context and pending confirmation state stay outside the trimmed message list. `AGENT_HISTORY_MAX_MESSAGES` and the approximate `AGENT_HISTORY_TOKEN_BUDGET` tune history size. Model-iteration and tool-call counters/usage metrics reset per turn and do not accumulate as conversation history.
 
 ### Public URLs and deployment topology
 
@@ -171,6 +173,7 @@ Common structured REST result: `{success:true,data:...}` or `{success:false,erro
 | GET /api/cart | current cart, computed totals and version |
 | POST /api/cart/items | dish_id, quantity, optional tightened constraints |
 | PATCH/DELETE /api/cart/items/:dishId | quantity/version or remove; owner only |
+| POST /api/cart/items/replace | old_dish_id, new_dish_id, quantity, version; single compare-and-swap replacement |
 | DELETE /api/cart | explicit clear |
 | POST /api/orders/preview | current cart, optional tightened constraints; confirmation_id |
 | POST /api/orders/confirmations/:confirmationId/approve-high-value | authenticated explicit approval action bound to that preview; no caller-supplied approval boolean |
@@ -204,7 +207,7 @@ No detailed parameter table published in supplied brief; below is proposed exter
 
 Useful extra tools (not replacements): update_cart_item(dish_id, quantity), remove_from_cart(dish_id), clear_cart() (require explicit user intent), swap_cart_item(old_dish_id,new_dish_id,quantity) atomic where possible. Restrict destructive actions. No tool for arbitrary DB queries, raw URL, arbitrary code execution, or modifying user identity/preferences. Map all tools to same authenticated Commerce API. Use stateless request-scoped auth or securely isolated sessions; if stateful MCP session belongs to principal A, reject token B. Test multiple users concurrently, including stale session and missing headers. Set transport timeout and bounded retry only for read-safe calls. Never auto-retry place/cancel or other side effects on unknown result unless explicit idempotency contract.
 
-T07 currently implements only mandatory `add_to_cart`, which increments an existing dish quantity. This supports multi-turn add/increase edits; setting a lower quantity and removing/swapping items still need additive update/remove/swap tools before the agent can support the complete edit contract. The existing Express API already exposes versioned PATCH/DELETE cart routes.
+T08 cart management binds mandatory `add_to_cart` and `view_cart` plus additive typed `update_cart_quantity`, `remove_cart_item`, and `replace_cart_item` tools. Each edit reads the current owner cart/version first and makes one protected backend mutation; it never retries conflicts. Express replacement validates the candidate and projected cart before one version-conditional write, so a rejected candidate preserves the old line. Cart mutations consume outstanding previews, while confirmation placement independently checks cart version and snapshot. Agent state retains the latest authoritative cart snapshot, including exact prices, quantities and version, separately from the lossy conversation summary. The graph blocks more than one cart mutation per user turn and does not bind placement, cancellation, or approval actions.
 
 Placement and tracking outputs carry the same safe order summary (canonical dish IDs, quantities, prices, total, status and ETA/history) and a backend-derived cancellation eligibility flag. Cancellation returns the resulting safe summary and false eligibility. The model-facing output omits address IDs, owner IDs and internal database fields.
 
@@ -302,7 +305,7 @@ twiggy-genie/
   docs/AI_USAGE_LOG.md
 ```
 
-Example env names (placeholders only): backend MONGODB_URI, JWT_SECRET, JWT_ISSUER, JWT_AUDIENCE, PORT, ALLOWED_ORIGINS, DEFAULT_BUDGET, SIMULATION_SPEED; Python COMMERCE_API_URL, PUBLIC_MCP_URL, LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, MCP_TIMEOUT, CONVERSATION_DB_URI (scoped if used); frontend VITE_API_BASE_URL (public URL only). Do not put secrets under VITE_*. Keep secret managers/host environment variables, gitignore .env*, except .env.example; no real passwords/key in docs or Git history. Pin dependencies and publish reproducible startup commands after verification.
+Example env names (placeholders only): backend MONGODB_URI, JWT_SECRET, JWT_ISSUER, JWT_AUDIENCE, PORT, ALLOWED_ORIGINS, DEFAULT_BUDGET, SIMULATION_SPEED; Python COMMERCE_API_URL, PUBLIC_MCP_URL, LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, MCP_TIMEOUT, AGENT_CHECKPOINT_MONGODB_URI (dedicated scoped credential only), AGENT_CHECKPOINT_DB_NAME, AGENT_HISTORY_MAX_MESSAGES, AGENT_HISTORY_TOKEN_BUDGET; frontend VITE_API_BASE_URL (public URL only). Do not put secrets under VITE_*. Keep secret managers/host environment variables, gitignore .env*, except .env.example; no real passwords/key in docs or Git history. Pin dependencies and publish reproducible startup commands after verification.
 
 ## 8. Release checklist and trade-offs
 

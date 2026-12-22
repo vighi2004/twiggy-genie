@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/authenticate.js';
-import { addDish, clearCart, removeDish, updateQuantity, viewCart } from '../services/cartService.js';
+import { addDish, clearCart, removeDish, replaceDish, updateQuantity, viewCart } from '../services/cartService.js';
 
 const router = Router();
 router.use(authenticate);
@@ -20,6 +20,12 @@ router.patch('/items/:dishId', async (request, response, next) => {
   try {
     if (!validBody(request.body, ['quantity', 'version'])) return response.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Only quantity and version are accepted.' } });
     return response.json({ cart: await updateQuantity(request.user, request.params.dishId, request.body.quantity, request.body.version) });
+  } catch (error) { return next(error); }
+});
+router.post('/items/replace', async (request, response, next) => {
+  try {
+    if (!validBody(request.body, ['old_dish_id', 'new_dish_id', 'quantity', 'version'])) return response.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Only old_dish_id, new_dish_id, quantity, and version are accepted.' } });
+    return response.json({ cart: await replaceDish(request.user, request.body.old_dish_id, request.body.new_dish_id, request.body.quantity, request.body.version) });
   } catch (error) { return next(error); }
 });
 router.delete('/items/:dishId', async (request, response, next) => {

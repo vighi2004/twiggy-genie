@@ -1,4 +1,5 @@
 import Cart from '../models/Cart.js';
+import Confirmation from '../models/Confirmation.js';
 import Dish from '../models/Dish.js';
 import Restaurant from '../models/Restaurant.js';
 import { estimatedDeliveryMinutes, validCoordinates } from '../utils/geo.js';
@@ -66,6 +67,7 @@ async function mutate(user, expectedVersion, update) {
     { ...update, $inc: { version: 1 } }, { new: true, runValidators: true },
   );
   if (!changed) fail(409, 'CART_VERSION_CONFLICT', 'Cart changed since it was read. Fetch the current cart and retry your edit.');
+  await Confirmation.updateMany({ userId: user._id, cartId: changed._id, consumedAt: null }, { $set: { consumedAt: new Date() } });
   return loadCanonical(changed, user);
 }
 
@@ -117,4 +119,31 @@ export async function removeDish(user, dishId, expectedVersion) {
 
 export async function clearCart(user, expectedVersion) {
   return mutate(user, expectedVersion, { $set: { items: [], restaurantId: null } });
+}
+
+export async function replaceDish(user, oldDishId, newDishId, quantity, expectedVersion) {
+  if (!/^D\d{4}$/.test(oldDishId) || !/^D\d{4}$/.test(newDishId)) fail(400, 'INVALID_DISH_ID', 'Both dish IDs must be valid catalog IDs.');
+  quantityValue(quantity);
+  const cart = await getOrCreate(user._id);
+  if (cart.version !== expectedVersion) fail(409, 'CART_VERSION_CONFLICT', 'Cart changed since it was read. Fetch the current cart and retry your edit.');
+  await loadCanonical(cart, user);
+  if (!cart.items.some((item) => item.dishId === oldDishId)) fail(404, 'CART_ITEM_NOT_FOUND', 'The item to replace is not in this cart.');
+  const dish = await Dish.findOne({ id: newDishId }).lean();
+  if (!dish) fail(404, 'DISH_NOT_FOUND', 'Replacement dish was not found.');
+  const restaurant = await Restaurant.findOne({ id: dish.restaurant_id }).lean();
+  if (!restaurant) fail(404, 'RESTAURANT_NOT_FOUND', 'Replacement restaurant was not found.');
+  if (!restaurant.is_open) fail(409, 'RESTAURANT_CLOSED', 'Replacement restaurant is closed.');
+  if (restaurant.city !== user.city) fail(409, 'RESTAURANT_CITY_MISMATCH', 'Replacement restaurant is outside the user’s delivery city.');
+  checkDish(dish, profileOf(user));
+  if (cart.restaurantId !== restaurant.id) fail(409, 'RESTAURANT_GROUPING_CONFLICT', 'Replacement must be from the cart restaurant.');
+  const kept = cart.items.filter((item) => item.dishId !== oldDishId && item.dishId !== newDishId)
+    .map((item) => ({ dishId: item.dishId, quantity: item.quantity }));
+  const nextQuantity = quantity + (cart.items.find((item) => item.dishId === newDishId)?.quantity ?? 0);
+  quantityValue(nextQuantity);
+  const items = [...kept, { dishId: newDishId, quantity: nextQuantity }];
+  const prices = new Map((await Dish.find({ id: { $in: items.map((item) => item.dishId) } }).lean())
+    .map((item) => [item.id, item.price]));
+  const projected = items.reduce((sum, item) => sum + item.quantity * (prices.get(item.dishId) ?? 0), 0);
+  if (projected > user.defaultBudget) fail(409, 'BUDGET_EXCEEDED', 'Replacement would exceed the profile budget.');
+  return mutate(user, expectedVersion, { $set: { items } });
 }

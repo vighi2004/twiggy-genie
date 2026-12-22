@@ -234,8 +234,26 @@ try {
   assert.equal(invalidQuantity.status, 400);
   const updated = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}`, { method: 'PATCH', token: login.data.token, body: { quantity: 3, version: 1 } });
   assert.equal(updated.status, 200); assert.equal(updated.data.cart.total, eligibleDish.price * 3);
+  const decreased = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}`, { method: 'PATCH', token: login.data.token, body: { quantity: 1, version: 2 } });
+  assert.equal(decreased.status, 200); assert.equal(decreased.data.cart.total, eligibleDish.price);
   const staleEdit = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}`, { method: 'PATCH', token: login.data.token, body: { quantity: 4, version: 1 } });
   assert.equal(staleEdit.status, 409);
+  const replacementDish = await Dish.findOne({ restaurant_id: openRestaurant.id, id: { $ne: eligibleDish.id }, veg_type: { $in: ['veg', 'egg'] }, allergens: { $nin: ['soy'] } }).lean();
+  let activeCartDishId = eligibleDish.id;
+  if (replacementDish) {
+    const replace = await jsonRequest(baseUrl, '/api/cart/items/replace', { method: 'POST', token: login.data.token,
+      body: { old_dish_id: eligibleDish.id, new_dish_id: replacementDish.id, quantity: 1, version: 3 } });
+    assert.equal(replace.status, 200); assert.deepEqual(replace.data.cart.items.map((item) => item.dish_id), [replacementDish.id]);
+    assert.equal(replace.data.cart.items[0].quantity, 1); activeCartDishId = replacementDish.id;
+    const failedReplace = await jsonRequest(baseUrl, '/api/cart/items/replace', { method: 'POST', token: login.data.token,
+      body: { old_dish_id: replacementDish.id, new_dish_id: 'D9999', quantity: 1, version: 4 } });
+    assert.equal(failedReplace.status, 404);
+    const afterFailure = await jsonRequest(baseUrl, '/api/cart', { token: login.data.token });
+    assert.deepEqual(afterFailure.data.cart.items.map((item) => item.dish_id), [replacementDish.id]);
+    const staleReplace = await jsonRequest(baseUrl, '/api/cart/items/replace', { method: 'POST', token: login.data.token,
+      body: { old_dish_id: replacementDish.id, new_dish_id: eligibleDish.id, quantity: 1, version: 3 } });
+    assert.equal(staleReplace.status, 409);
+  }
   const foreignCart = await jsonRequest(baseUrl, '/api/cart', { token: secondSignup.data.token });
   assert.equal(foreignCart.data.cart.items.length, 0);
   const closedRestaurant = await Restaurant.findOne({ city: 'Pune', is_open: false }).lean();
@@ -257,9 +275,9 @@ try {
     const dietDish = await Dish.findOne({ restaurant_id: openRestaurant.id, veg_type: 'nonveg' }).lean();
     if (dietDish) { const unsafe = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: evalOne.data.token, body: { dish_id: dietDish.id, quantity: 1, version: 0 } }); assert.equal(unsafe.status, 409); assert.equal(unsafe.data.error.code, 'DIET_VIOLATION'); }
   }
-  const remove = await jsonRequest(baseUrl, `/api/cart/items/${eligibleDish.id}?version=2`, { method: 'DELETE', token: login.data.token });
+  const remove = await jsonRequest(baseUrl, `/api/cart/items/${activeCartDishId}?version=${replacementDish ? 4 : 3}`, { method: 'DELETE', token: login.data.token });
   assert.equal(remove.status, 200); assert.equal(remove.data.cart.items.length, 0);
-  const clear = await jsonRequest(baseUrl, '/api/cart', { method: 'DELETE', token: login.data.token, body: { version: 3 } });
+  const clear = await jsonRequest(baseUrl, '/api/cart', { method: 'DELETE', token: login.data.token, body: { version: replacementDish ? 5 : 4 } });
   assert.equal(clear.status, 200);
   await Promise.all([Confirmation.init(), Order.init()]);
   const confirmationIndexes = await Confirmation.collection.indexes();
@@ -353,7 +371,7 @@ try {
   const changedCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
   assert.equal((await jsonRequest(baseUrl, `/api/cart/items/${checkoutDish.id}`, { method: 'PATCH', token: checkoutUser.data.token, body: { quantity: 2, version: changedCart.version } })).status, 200);
   const stalePlace = await jsonRequest(baseUrl, '/api/orders/place', { method: 'POST', token: checkoutUser.data.token, body: { confirmation_id: stalePreview.data.preview.confirmation_id } });
-  assert.equal(stalePlace.status, 409); assert.equal(stalePlace.data.error.code, 'CONFIRMATION_STALE');
+  assert.equal(stalePlace.status, 409); assert.equal(stalePlace.data.error.code, 'CONFIRMATION_CONSUMED');
 
   checkoutCart = (await jsonRequest(baseUrl, '/api/cart', { token: checkoutUser.data.token })).data.cart;
   assert.equal((await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: checkoutUser.data.token, body: { dish_id: checkoutDish.id, quantity: 1, version: checkoutCart.version } })).status, 200);

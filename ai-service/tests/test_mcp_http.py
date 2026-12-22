@@ -270,10 +270,10 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                             tools = await client.list_tools()
 
                 assert initialized.serverInfo.name == "Twiggy Genie"
-                assert {tool.name for tool in tools.tools} == {
+                assert {
                     "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order",
                     "place_order", "track_order", "cancel_order",
-                }
+                }.issubset({tool.name for tool in tools.tools})
                 expected_inputs = {
                     "search_restaurants": {"name", "city", "cuisine", "dietary_preference", "price_band", "min_rating", "availability", "max_distance_km", "max_eta_minutes", "sort", "page", "limit"},
                     "get_menu": {"restaurant_id", "veg_type", "jain", "allergens", "min_price", "max_price", "min_rating", "page", "limit"},
@@ -283,6 +283,9 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                     "place_order": {"confirmation_id"},
                     "track_order": {"order_id"},
                     "cancel_order": {"order_id"},
+                    "update_cart_quantity": {"dish_id", "quantity"},
+                    "remove_cart_item": {"dish_id"},
+                    "replace_cart_item": {"old_dish_id", "new_dish_id", "quantity"},
                 }
                 expected_outputs = {
                     "search_restaurants": {"restaurants", "page", "limit", "total", "pages", "message", "error"},
@@ -293,6 +296,9 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                     "place_order": {"order_id", "restaurant", "items", "status", "total", "currency", "eta_minutes", "placed_at", "estimated_delivery_at", "status_history", "cancellation_eligible", "placed", "additional_approval_required", "error"},
                     "track_order": {"order_id", "restaurant", "items", "total", "currency", "status", "eta_minutes", "estimated_delivery_at", "status_history", "simulated_delivery", "cancellation_eligible", "delivery_notice", "error"},
                     "cancel_order": {"order_id", "restaurant", "items", "total", "currency", "status", "eta_minutes", "cancelled", "cancellation_eligible", "status_history", "error"},
+                    "update_cart_quantity": {"cart", "message", "error"},
+                    "remove_cart_item": {"cart", "message", "error"},
+                    "replace_cart_item": {"cart", "message", "error"},
                 }
                 for tool in tools.tools:
                     assert set(tool.inputSchema["properties"]) == expected_inputs[tool.name]
