@@ -31,6 +31,7 @@ try {
   orders.set(String(completed._id), completed);
   const tracked = await trackOrder(owner, String(completed._id), now);
   assert.equal(tracked.status, 'DELIVERED'); assert.equal(completed.statusHistory.length, 5);
+  assert.equal(tracked.items[0].quantity, 2); assert.equal(tracked.total, 100); assert.equal(tracked.cancellation_eligible, false);
   const afterRestartStyleRead = await trackOrder(owner, String(completed._id), now);
   assert.equal(afterRestartStyleRead.status_history.length, 5, 'repeated reads must not duplicate persisted transitions');
   assert.equal((await getOrderDetail(owner, String(completed._id))).items[0].unit_price, 50);
@@ -39,6 +40,7 @@ try {
   const cancellable = orderBase(); orders.set(String(cancellable._id), cancellable);
   const cancelled = await cancelOrder(owner, String(cancellable._id), new Date('2029-12-31T23:00:00.000Z'));
   assert.equal(cancelled.status, 'CANCELLED'); assert.equal(cancelled.status_history.at(-1).status, 'CANCELLED');
+  assert.equal(cancelled.items[0].quantity, 2); assert.equal(cancelled.cancellation_eligible, undefined);
   await assert.rejects(trackOrder(owner, String(cancellable._id), now).then(() => cancelOrder(owner, String(cancellable._id), now)), (error) => error.code === 'ORDER_TERMINAL');
   await assert.rejects(getOrderDetail(stranger, String(cancellable._id)), (error) => error.code === 'ORDER_NOT_FOUND');
   await assert.rejects(trackOrder(owner, 'bad-id', now), (error) => error.code === 'INVALID_ORDER_ID');

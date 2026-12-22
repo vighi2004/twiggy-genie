@@ -198,11 +198,21 @@ No detailed parameter table published in supplied brief; below is proposed exter
 | add_to_cart | dish_id, quantity=1, optional stricter order constraints | updated cart and totals or structured rejection |
 | view_cart | no required args | own cart, items, version, total, ETA |
 | preview_order | optional stricter constraints | cart summary, confirmation_id, expires_at, high_value |
-| place_order | confirmation_id, optional high_value_confirmed=false | order_id, status, summary or structured error/challenge |
-| track_order | order_id | status, ETA, stage timestamps |
-| cancel_order | order_id | order_id, status, cancellation result |
+| place_order | confirmation_id, optional high_value_confirmed=false | order ID, restaurant/items/quantities, authoritative total, status, ETA/delivery time, status history and cancellation eligibility; structured error/challenge |
+| track_order | order_id | order ID, restaurant/items/quantities/total, current status, ETA/delivery time, status history, simulated-delivery notice and cancellation eligibility |
+| cancel_order | order_id | order ID, restaurant/items/quantities/total, status, ETA, status history, cancellation result and cancellation eligibility |
 
 Useful extra tools (not replacements): update_cart_item(dish_id, quantity), remove_from_cart(dish_id), clear_cart() (require explicit user intent), swap_cart_item(old_dish_id,new_dish_id,quantity) atomic where possible. Restrict destructive actions. No tool for arbitrary DB queries, raw URL, arbitrary code execution, or modifying user identity/preferences. Map all tools to same authenticated Commerce API. Use stateless request-scoped auth or securely isolated sessions; if stateful MCP session belongs to principal A, reject token B. Test multiple users concurrently, including stale session and missing headers. Set transport timeout and bounded retry only for read-safe calls. Never auto-retry place/cancel or other side effects on unknown result unless explicit idempotency contract.
+
+T07 currently implements only mandatory `add_to_cart`, which increments an existing dish quantity. This supports multi-turn add/increase edits; setting a lower quantity and removing/swapping items still need additive update/remove/swap tools before the agent can support the complete edit contract. The existing Express API already exposes versioned PATCH/DELETE cart routes.
+
+Placement and tracking outputs carry the same safe order summary (canonical dish IDs, quantities, prices, total, status and ETA/history) and a backend-derived cancellation eligibility flag. Cancellation returns the resulting safe summary and false eligibility. The model-facing output omits address IDs, owner IDs and internal database fields.
+
+The FastAPI service exposes both `/mcp` and `POST /api/eval/token` on one origin. The eval route validates the profile against the accepted field allowlist, makes one HTTPX POST to the fixed Express `/api/eval/token` URL, and preserves Express's response status. Success is accepted only when the response is exactly `{ "token": "..." }`. It forwards no authorization header, logs no request/response data, and never retries user creation. FastAPI request-validation errors use a redacted response so submitted values are not echoed. Express remains the sole evaluation-user creator and token issuer.
+
+Local T07 verification uses `uv run --frozen -m tests.live_mcp_e2e` and `uv run --frozen -m tests.live_eval_origin_smoke` from `ai-service/`. Both scripts start temporary local Express and FastAPI listeners and call an exact-ID cleanup helper in `finally`. The first covers the full order flow; the second creates a token through FastAPI `/api/eval/token` and uses that token with the official MCP client at `/mcp` on the same FastAPI origin. They require `backend/.env` with Atlas/JWT settings and access to the configured Atlas database. Neither uses a public service.
+
+The local single-origin route gap is resolved by FastAPI's fixed eval-token proxy. Public deployment remains unverified: publish the FastAPI origin over HTTPS, configure its `BACKEND_BASE_URL` to a reachable Express service, and preserve Streamable HTTP headers/body streaming through any external ingress. Do not expose arbitrary backend paths through this proxy; it only accepts `POST /api/eval/token`.
 
 ### Agent orchestration
 

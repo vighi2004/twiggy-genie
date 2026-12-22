@@ -49,6 +49,8 @@ try {
   assert.equal(approval.approved, true); assert.equal(confirmations.get(highPreview.confirmation_id).highValueApprovedAt instanceof Date, true);
   const placed = await placeOrder(user, highPreview.confirmation_id);
   assert.equal(placed.status, 'PLACED'); assert.equal(placed.total, 2100); assert.equal(cart.items.length, 0); assert.equal(cart.version, beforeApprovalVersion + 1);
+  assert.equal(placed.items[0].quantity, 1); assert.equal(placed.items[0].unit_price, 2100);
+  assert.equal(placed.status_history[0].status, 'PLACED'); assert.equal(placed.cancellation_eligible, true);
   assert.equal(confirmations.get(highPreview.confirmation_id).consumedAt instanceof Date, true); assert.equal(orders.length, 1);
   await assert.rejects(placeOrder(user, highPreview.confirmation_id), (error) => error.code === 'CONFIRMATION_CONSUMED');
 

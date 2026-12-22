@@ -68,7 +68,11 @@ export async function getOrderDetail(user, orderId) {
 
 export async function trackOrder(user, orderId, now = new Date()) {
   const order = await advanceOrderStatus(user, orderId, now);
-  return { order_id: String(order._id), status: order.status, eta_minutes: order.status === 'DELIVERED' ? 0 : order.etaMinutes, estimated_delivery_at: order.estimatedDeliveryAt, status_history: order.statusHistory, simulated_delivery: true, delivery_notice: 'This is a simulated order status, not real-time delivery tracking.' };
+  return {
+    ...publicOrder(order),
+    eta_minutes: order.status === 'DELIVERED' ? 0 : order.etaMinutes,
+    cancellation_eligible: ['PLACED', 'ACCEPTED', 'PREPARING'].includes(order.status),
+  };
 }
 
 export async function cancelOrder(user, orderId, now = new Date()) {

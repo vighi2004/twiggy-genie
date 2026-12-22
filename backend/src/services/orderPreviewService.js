@@ -168,7 +168,25 @@ export async function placeOrder(user, confirmationId, now = new Date()) {
       }], { session });
       placed = order;
     });
-    return { order_id: String(placed._id), status: placed.status, total: placed.totalPaise / 100, currency: 'INR', eta_minutes: placed.etaMinutes, placed_at: placed.placedAt.toISOString() };
+    return {
+      order_id: String(placed._id),
+      restaurant: { id: placed.restaurantId, name: placed.restaurantName },
+      items: placed.items.map((item) => ({
+        dish_id: item.dishId,
+        name: item.name,
+        quantity: item.quantity,
+        unit_price: item.unitPricePaise / 100,
+        line_total: item.lineTotalPaise / 100,
+      })),
+      status: placed.status,
+      total: placed.totalPaise / 100,
+      currency: 'INR',
+      eta_minutes: placed.etaMinutes,
+      estimated_delivery_at: placed.estimatedDeliveryAt.toISOString(),
+      placed_at: placed.placedAt.toISOString(),
+      status_history: placed.statusHistory.map(({ status, at }) => ({ status, at })),
+      cancellation_eligible: ['PLACED', 'ACCEPTED', 'PREPARING'].includes(placed.status),
+    };
   } finally {
     await session.endSession();
   }
