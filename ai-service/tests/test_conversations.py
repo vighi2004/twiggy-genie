@@ -6,9 +6,11 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 from langgraph.checkpoint.memory import InMemorySaver
+from langchain_core.tools import StructuredTool
+from pydantic import BaseModel
 
 from app.agent.conversations import ConversationManager, ConversationNotFoundError, redact_sensitive_text
-from app.agent.graph import build_graph
+from app.agent.graph import _explicit_cancel_request, build_graph
 from app.agent.history import summarize_trimmed_user_context, trim_history
 
 
@@ -229,5 +231,255 @@ def test_mocked_ambiguous_cart_reference_asks_once_without_mutating() -> None:
         assert result["messages"][-1].content == "Which cart item would you like me to remove?"
         assert result.get("mutation_calls", 0) == 0
         assert not any(getattr(message, "tool_calls", []) for message in result["messages"])
+
+    asyncio.run(run())
+
+
+def _approval_graph(checkpointer, *, high_value=False, expired=False, stale=False):
+    confirmation_id = "C" * 43
+    expiry = "2000-01-01T00:00:00+00:00" if expired else "2999-01-01T00:00:00+00:00"
+    preview = {
+        "confirmation_id": confirmation_id, "cart_version": 4, "restaurant": {"restaurant_id": "R001", "name": "Dosa"},
+        "address": {"line": "1 Test Road", "city": "Pune"},
+        "items": [{"dish_id": "D0001", "name": "Idli", "quantity": 2, "unit_price": 80, "line_total": 160}],
+        "total": 160 if not high_value else 2400, "currency": "INR", "eta_minutes": 25,
+        "expires_at": expiry, "high_value": high_value,
+        "additional_approval_required": high_value, "confirmed": False, "placed": False,
+    }
+
+    class NoArgs(BaseModel):
+        pass
+
+    async def preview_order():
+        return preview
+
+    preview_tool = StructuredTool.from_function(coroutine=preview_order, name="preview_order",
+                                               description="Create a mocked authoritative preview.", args_schema=NoArgs)
+
+    class FakeMCP:
+        def __init__(self):
+            self.placements = 0
+            self.high_approvals = 0
+
+        async def langchain_tools(self, allowed):
+            assert "preview_order" in allowed
+            return [preview_tool]
+
+        async def approve_high_value(self, requested_id):
+            assert requested_id == confirmation_id
+            self.high_approvals += 1
+            return {"confirmation_id": requested_id, "approved": True}
+
+        async def call(self, name, args):
+            assert name == "place_order" and args == {"confirmation_id": confirmation_id}
+            self.placements += 1
+            if stale:
+                return {"error": {"code": "CONFIRMATION_STALE", "message": "stale"}}
+            return {"order_id": "order-1", "status": "PLACED", "total": preview["total"]}
+
+    class PreviewModel:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, _messages):
+            return AIMessage(content="", tool_calls=[{
+                "name": "preview_order", "args": {}, "id": "preview-call", "type": "tool_call"
+            }])
+
+    mcp = FakeMCP()
+    return build_graph(PreviewModel(), mcp_client=mcp, checkpointer=checkpointer), mcp, confirmation_id
+
+
+def test_interrupt_approval_rejection_high_value_expiry_stale_replay_and_recovery():
+    async def run():
+        # Ordinary approval resumes a paused checkpoint and places exactly once.
+        checkpointer = InMemorySaver()
+        graph, mcp, confirm_id = _approval_graph(checkpointer)
+        manager = ConversationManager(graph, checkpointer)
+        pending = await manager.turn(authenticated_owner_id="owner-approve", text="Preview my order")
+        assert pending.status == "pending_approval"
+        assert pending.pending_confirmation["confirmation_id"] == confirm_id
+        assert "2 × Idli" in pending.response and "1 Test Road" in pending.response
+        recovered = ConversationManager(graph, checkpointer)
+        result = await recovered.resume_approval(authenticated_owner_id="owner-approve",
+            conversation_id=pending.conversation_id, pending_preview_id=confirm_id, decision="approve", stage="primary")
+        assert result["status"] == "placed" and mcp.placements == 1
+        with pytest.raises(ValueError):
+            await manager.resume_approval(authenticated_owner_id="owner-approve", conversation_id=pending.conversation_id,
+                pending_preview_id=confirm_id, decision="approve", stage="primary")
+
+        # Rejection resumes without either high-value approval or placement.
+        rejected_store = InMemorySaver()
+        reject_graph, reject_mcp, reject_id = _approval_graph(rejected_store)
+        reject_manager = ConversationManager(reject_graph, rejected_store)
+        rejected = await reject_manager.turn(authenticated_owner_id="owner-reject", text="Preview")
+        response = await reject_manager.resume_approval(authenticated_owner_id="owner-reject",
+            conversation_id=rejected.conversation_id, pending_preview_id=reject_id, decision="reject", stage="primary")
+        assert response["status"] == "rejected" and reject_mcp.placements == 0
+
+        # A different authenticated owner cannot resume this checkpoint.
+        with pytest.raises(ConversationNotFoundError):
+            await reject_manager.resume_approval(authenticated_owner_id="other", conversation_id=rejected.conversation_id,
+                pending_preview_id=reject_id, decision="approve", stage="primary")
+
+        # High-value first approval causes a distinct second interrupt; only that second stage may place.
+        high_store = InMemorySaver()
+        high_graph, high_mcp, high_id = _approval_graph(high_store, high_value=True)
+        high_manager = ConversationManager(high_graph, high_store)
+        high_pending = await high_manager.turn(authenticated_owner_id="owner-high", text="Preview expensive order")
+        first = await high_manager.resume_approval(authenticated_owner_id="owner-high", conversation_id=high_pending.conversation_id,
+            pending_preview_id=high_id, decision="approve", stage="primary")
+        assert first["status"] == "pending_approval" and first["approval_stage"] == "high_value"
+        assert high_mcp.placements == 0 and high_mcp.high_approvals == 0
+        with pytest.raises(ValueError):
+            await high_manager.resume_approval(authenticated_owner_id="owner-high", conversation_id=high_pending.conversation_id,
+                pending_preview_id=high_id, decision="approve", stage="primary")
+        second = await high_manager.resume_approval(authenticated_owner_id="owner-high", conversation_id=high_pending.conversation_id,
+            pending_preview_id=high_id, decision="approve", stage="high_value")
+        assert second["status"] == "placed" and high_mcp.high_approvals == 1 and high_mcp.placements == 1
+
+        # Expired and stale confirmations never create an order; stale is detected by Express on the one placement attempt.
+        expired_store = InMemorySaver()
+        expired_graph, expired_mcp, expired_id = _approval_graph(expired_store, expired=True)
+        expired_manager = ConversationManager(expired_graph, expired_store)
+        expired_pending = await expired_manager.turn(authenticated_owner_id="owner-expired", text="Preview")
+        expired_result = await expired_manager.resume_approval(authenticated_owner_id="owner-expired",
+            conversation_id=expired_pending.conversation_id, pending_preview_id=expired_id, decision="approve", stage="primary")
+        assert expired_result["status"] == "expired" and expired_mcp.placements == 0
+
+        stale_store = InMemorySaver()
+        stale_graph, stale_mcp, stale_id = _approval_graph(stale_store, stale=True)
+        stale_manager = ConversationManager(stale_graph, stale_store)
+        stale_pending = await stale_manager.turn(authenticated_owner_id="owner-stale", text="Preview")
+        stale_result = await stale_manager.resume_approval(authenticated_owner_id="owner-stale",
+            conversation_id=stale_pending.conversation_id, pending_preview_id=stale_id, decision="approve", stage="primary")
+        assert stale_result["status"] == "stale" and stale_mcp.placements == 1
+
+    asyncio.run(run())
+
+
+def _tracking_graph(checkpointer, *, order_count=1, cancellation_error=None):
+    order_id = "0123456789abcdef01234567"
+    base_order = {
+        "order_id": order_id, "restaurant": {"restaurant_id": "R001", "name": "Dosa House"},
+        "items": [{"dish_id": "D0001", "name": "Idli", "quantity": 1, "unit_price": 80, "line_total": 80}],
+        "total": 80, "currency": "INR", "status": "PLACED", "eta_minutes": 20,
+        "estimated_delivery_at": "2099-01-01T00:20:00+00:00", "status_history": [{"status": "PLACED", "at": "2099-01-01T00:00:00+00:00"}],
+        "simulated_delivery": True, "cancellation_eligible": True,
+        "delivery_notice": "Delivery status is simulated.",
+    }
+
+    class OrderArgs(BaseModel):
+        order_id: str
+
+    class EmptyArgs(BaseModel):
+        pass
+
+    async def track(order_id: str):
+        assert order_id == base_order["order_id"]
+        return base_order
+
+    async def list_orders():
+        return {"orders": [base_order, {**base_order, "order_id": "fedcba9876543210fedcba98"}][:order_count]}
+
+    track_tool = StructuredTool.from_function(coroutine=track, name="track_order", description="Read actual order status.", args_schema=OrderArgs)
+    list_tool = StructuredTool.from_function(coroutine=list_orders, name="list_orders", description="List owner orders.", args_schema=EmptyArgs)
+
+    class FakeMCP:
+        def __init__(self):
+            self.cancellations = 0
+
+        async def langchain_tools(self, allowed):
+            assert {"track_order", "list_orders"}.issubset(allowed)
+            assert "cancel_order" not in allowed
+            return [track_tool, list_tool]
+
+        async def call(self, name, arguments):
+            if name == "list_orders":
+                return await list_orders()
+            if name == "cancel_order":
+                self.cancellations += 1
+                if cancellation_error:
+                    return {"error": {"code": cancellation_error, "message": "backend rule"}}
+                return {"order_id": arguments["order_id"], "status": "CANCELLED", "cancelled": True}
+            raise AssertionError(f"unexpected deterministic call {name}")
+
+    class TrackModel:
+        def bind_tools(self, tools):
+            names = {tool.name for tool in tools}
+            assert {"track_order", "list_orders"}.issubset(names)
+            assert "cancel_order" not in names
+            return self
+
+        async def ainvoke(self, messages):
+            latest_index = max(i for i, message in enumerate(messages) if isinstance(message, HumanMessage))
+            if not any(isinstance(message, ToolMessage) for message in messages[latest_index + 1:]):
+                return AIMessage(content="", tool_calls=[{
+                    "name": "track_order", "args": {"order_id": order_id}, "id": "track-call", "type": "tool_call"
+                }])
+            return AIMessage(content=f"Order {order_id} is PLACED. Delivery is simulated.")
+
+    mcp = FakeMCP()
+    graph = build_graph(TrackModel(), mcp_client=mcp, checkpointer=checkpointer)
+    return graph, mcp, order_id
+
+
+def test_tracking_ambiguity_and_deterministic_cancellation_confirmation():
+    assert not _explicit_cancel_request("Can I cancel my order?")
+    assert not _explicit_cancel_request("Should I cancel this order now?")
+    assert not _explicit_cancel_request("Don't cancel my order")
+    assert _explicit_cancel_request("Please cancel my order")
+
+    async def run():
+        store = InMemorySaver()
+        graph, mcp, order_id = _tracking_graph(store)
+        manager = ConversationManager(graph, store)
+        status = await manager.turn(authenticated_owner_id="track-owner", text="Where is my order?")
+        assert status.status == "ready" and "simulated" in status.response
+        assert status.tracking_result["order_id"] == "0123456789abcdef01234567"
+        assert mcp.cancellations == 0
+
+        # One explicit cancellation request creates a checkpointed interrupt; reject does not call cancel_order.
+        pending = await manager.turn(authenticated_owner_id="track-owner", text="Please cancel my order.")
+        assert pending.status == "pending_cancellation"
+        assert pending.pending_cancellation["order_id"] == order_id
+        assert "Reply approve or reject" in pending.response
+        rejected = await manager.resume_cancellation(authenticated_owner_id="track-owner",
+            conversation_id=pending.conversation_id, order_id=order_id, decision="reject")
+        assert rejected["status"] == "rejected" and mcp.cancellations == 0
+
+        pending_again = await manager.turn(authenticated_owner_id="track-owner", text="Please cancel my order.")
+        cancelled = await manager.resume_cancellation(authenticated_owner_id="track-owner",
+            conversation_id=pending_again.conversation_id, order_id=order_id, decision="approve")
+        assert cancelled["status"] == "cancelled" and mcp.cancellations == 1
+        with pytest.raises(ValueError):
+            await manager.resume_cancellation(authenticated_owner_id="track-owner",
+                conversation_id=pending_again.conversation_id, order_id=order_id, decision="approve")
+        with pytest.raises(ConversationNotFoundError):
+            await manager.resume_cancellation(authenticated_owner_id="foreign-owner",
+                conversation_id=pending_again.conversation_id, order_id=order_id, decision="approve")
+
+        ambiguous_store = InMemorySaver()
+        ambiguous_graph, ambiguous_mcp, _ = _tracking_graph(ambiguous_store, order_count=2)
+        ambiguous_manager = ConversationManager(ambiguous_graph, ambiguous_store)
+        ambiguous = await ambiguous_manager.turn(authenticated_owner_id="multi-owner", text="Where is my order?")
+        assert ambiguous.status == "ambiguous_order" and "multiple orders" in ambiguous.response.lower()
+        assert len(ambiguous.order_choices) == 2 and ambiguous_mcp.cancellations == 0
+
+        cutoff_store = InMemorySaver()
+        cutoff_graph, cutoff_mcp, cutoff_id = _tracking_graph(cutoff_store, cancellation_error="CANCELLATION_NOT_ALLOWED")
+        cutoff_manager = ConversationManager(cutoff_graph, cutoff_store)
+        cutoff_pending = await cutoff_manager.turn(authenticated_owner_id="cutoff-owner", text="Cancel my order")
+        cutoff = await cutoff_manager.resume_cancellation(authenticated_owner_id="cutoff-owner",
+            conversation_id=cutoff_pending.conversation_id, order_id=cutoff_id, decision="approve")
+        assert cutoff["status"] == "not_allowed" and cutoff_mcp.cancellations == 1
+
+        terminal_store = InMemorySaver()
+        terminal_graph, terminal_mcp, terminal_id = _tracking_graph(terminal_store, cancellation_error="ORDER_TERMINAL")
+        terminal_manager = ConversationManager(terminal_graph, terminal_store)
+        terminal_pending = await terminal_manager.turn(authenticated_owner_id="terminal-owner", text="Cancel my order")
+        terminal = await terminal_manager.resume_cancellation(authenticated_owner_id="terminal-owner",
+            conversation_id=terminal_pending.conversation_id, order_id=terminal_id, decision="approve")
+        assert terminal["status"] == "not_allowed" and terminal_mcp.cancellations == 1
 
     asyncio.run(run())

@@ -71,6 +71,60 @@ async function mutate(user, expectedVersion, update) {
   return loadCanonical(changed, user);
 }
 
+export async function addDishesBatch(user, requestedItems, expectedVersion, mutationId) {
+  if (!Number.isInteger(expectedVersion) || expectedVersion < 0) fail(400, 'INVALID_VERSION', 'version must be a non-negative integer.');
+  if (!Array.isArray(requestedItems) || requestedItems.length < 1 || requestedItems.length > 20) fail(400, 'INVALID_ITEMS', 'items must contain 1 to 20 dishes.');
+  if (typeof mutationId !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(mutationId)) fail(400, 'INVALID_MUTATION_ID', 'mutation_id must be a unique request identifier.');
+  const quantities = new Map();
+  for (const item of requestedItems) {
+    if (!item || typeof item.dish_id !== 'string' || !/^D\d{4}$/.test(item.dish_id)) fail(400, 'INVALID_DISH_ID', 'Every item needs a canonical dish ID.');
+    quantityValue(item.quantity);
+    quantities.set(item.dish_id, (quantities.get(item.dish_id) ?? 0) + item.quantity);
+    if (quantities.get(item.dish_id) > MAX_QUANTITY) fail(400, 'INVALID_QUANTITY', `Combined quantity cannot exceed ${MAX_QUANTITY}.`);
+  }
+  const cart = await getOrCreate(user._id);
+  if (cart.mutationIds?.includes(mutationId)) fail(409, 'DUPLICATE_MUTATION', 'This cart mutation was already executed.');
+  if (cart.version !== expectedVersion) fail(409, 'CART_VERSION_CONFLICT', 'Cart changed since it was read. Fetch the current cart and retry your edit.');
+  await loadCanonical(cart, user);
+  const ids = [...quantities.keys()];
+  const dishes = await Dish.find({ id: { $in: ids } }).lean();
+  const dishById = new Map(dishes.map((dish) => [dish.id, dish]));
+  if (dishById.size !== ids.length) fail(404, 'DISH_NOT_FOUND', 'One or more requested dishes were not found.');
+  const restaurantIds = new Set(dishes.map((dish) => dish.restaurant_id));
+  if (restaurantIds.size !== 1) fail(409, 'RESTAURANT_GROUPING_CONFLICT', 'All requested dishes must be from one restaurant.');
+  const restaurant = await Restaurant.findOne({ id: [...restaurantIds][0] }).lean();
+  if (!restaurant) fail(404, 'RESTAURANT_NOT_FOUND', 'Dish restaurant was not found.');
+  if (!restaurant.is_open) fail(409, 'RESTAURANT_CLOSED', 'Dishes cannot be added from a closed restaurant.');
+  if (restaurant.city !== user.city) fail(409, 'RESTAURANT_CITY_MISMATCH', 'Restaurant is outside the user’s delivery city.');
+  const profile = profileOf(user);
+  for (const dish of dishes) checkDish(dish, profile);
+  if (cart.restaurantId && cart.restaurantId !== restaurant.id) fail(409, 'RESTAURANT_GROUPING_CONFLICT', 'Cart contains another restaurant. Clear it before switching restaurants.');
+  const next = new Map(cart.items.map((item) => [item.dishId, item.quantity]));
+  for (const [dishId, quantity] of quantities) {
+    const totalQuantity = (next.get(dishId) ?? 0) + quantity;
+    if (totalQuantity > MAX_QUANTITY) fail(400, 'INVALID_QUANTITY', `Combined quantity cannot exceed ${MAX_QUANTITY}.`);
+    next.set(dishId, totalQuantity);
+  }
+  const priceById = new Map(dishes.map((dish) => [dish.id, dish.price]));
+  const existingDishes = await Dish.find({ id: { $in: [...next.keys()] } }).lean();
+  for (const dish of existingDishes) priceById.set(dish.id, dish.price);
+  const projected = [...next].reduce((sum, [dishId, quantity]) => sum + (priceById.get(dishId) ?? 0) * quantity, 0);
+  if (projected > profile.budget) fail(409, 'BUDGET_EXCEEDED', `Proposed cart total ₹${projected} exceeds the profile budget ₹${profile.budget}.`);
+  const changed = await Cart.findOneAndUpdate(
+    { _id: cart._id, userId: user._id, version: expectedVersion, mutationIds: { $ne: mutationId } },
+    { $set: { items: [...next].map(([dishId, quantity]) => ({ dishId, quantity })), restaurantId: restaurant.id },
+      $push: { mutationIds: { $each: [mutationId], $slice: -50 } }, $inc: { version: 1 } },
+    { new: true, runValidators: true },
+  );
+  if (!changed) {
+    const latest = await Cart.findOne({ userId: user._id }).lean();
+    if (latest?.mutationIds?.includes(mutationId)) fail(409, 'DUPLICATE_MUTATION', 'This cart mutation was already executed.');
+    fail(409, 'CART_VERSION_CONFLICT', 'Cart changed since it was read. Fetch the current cart and retry your edit.');
+  }
+  await Confirmation.updateMany({ userId: user._id, cartId: changed._id, consumedAt: null }, { $set: { consumedAt: new Date() } });
+  return loadCanonical(changed, user);
+}
+
 export async function viewCart(user) {
   const cart = await getOrCreate(user._id);
   return loadCanonical(cart, user);

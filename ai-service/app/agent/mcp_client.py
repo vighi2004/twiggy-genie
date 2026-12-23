@@ -7,7 +7,7 @@ import httpx
 from langchain_core.tools import StructuredTool
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from pydantic import ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, create_model
 
 
 class MCPClientError(RuntimeError):
@@ -22,9 +22,42 @@ _request_bearer: ContextVar[str | None] = ContextVar("agent_mcp_bearer", default
 class MCPToolClient:
     """Stateless official SDK client; bearer credentials exist only in request context."""
 
-    def __init__(self, server_url: str, timeout_seconds: float = 10):
+    def __init__(self, server_url: str, timeout_seconds: float = 10, backend_base_url: str | None = None):
         self.server_url = server_url
         self.timeout_seconds = timeout_seconds
+        self.backend_base_url = backend_base_url
+
+    async def approve_high_value(self, confirmation_id: str) -> dict[str, Any]:
+        """Perform one authenticated, fixed-path approval request; never retry a mutation."""
+        bearer = _request_bearer.get()
+        if not bearer:
+            raise MCPClientError("MCP_AUTH_REQUIRED", "An authenticated user context is required.")
+        if not self.backend_base_url:
+            raise MCPClientError("BACKEND_UNAVAILABLE", "The approval API is not configured.")
+        timeout = httpx.Timeout(self.timeout_seconds)
+        try:
+            async with httpx.AsyncClient(base_url=self.backend_base_url, timeout=timeout) as client:
+                response = await client.post(
+                    f"/api/orders/confirmations/{confirmation_id}/approve-high-value",
+                    headers={"Authorization": f"Bearer {bearer}"}, json={},
+                )
+        except httpx.TimeoutException as error:
+            raise MCPClientError("BACKEND_TIMEOUT", "The approval request timed out; it was not retried.") from error
+        except httpx.RequestError as error:
+            raise MCPClientError("BACKEND_UNAVAILABLE", "The approval service is unavailable.") from error
+        try:
+            payload = response.json()
+        except ValueError:
+            raise MCPClientError("INVALID_BACKEND_RESPONSE", "The approval service returned invalid data.")
+        if not response.is_success:
+            error = payload.get("error", {}) if isinstance(payload, dict) else {}
+            code = error.get("code") if isinstance(error, dict) else None
+            safe_code = code if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum() else "BACKEND_REQUEST_FAILED"
+            raise MCPClientError(safe_code, "The backend rejected high-value approval.")
+        approval = payload.get("approval") if isinstance(payload, dict) else None
+        if not isinstance(approval, dict) or approval.get("confirmation_id") != confirmation_id or approval.get("approved") is not True:
+            raise MCPClientError("INVALID_BACKEND_RESPONSE", "The approval service returned invalid data.")
+        return approval
 
     @staticmethod
     @asynccontextmanager
@@ -107,7 +140,7 @@ class MCPToolClient:
                 # The model must not invent or override those policy inputs.
                 if field_name in profile_owned_fields:
                     continue
-                annotation = _json_type(definition)
+                annotation = _json_type(definition, schema.get("$defs", {}))
                 default = ... if field_name in required else definition.get("default", None)
                 fields[field_name] = (annotation, default)
             args_schema = create_model(
@@ -117,16 +150,20 @@ class MCPToolClient:
             )
 
             async def invoke(_name=name, **kwargs):
-                return await self.call(_name, kwargs)
+                return await self.call(_name, _plain_json(kwargs))
 
             safe_descriptions = {
                 "search_restaurants": "Search restaurants using optional name, city, cuisine, price, rating and ETA filters. Do not provide a dietary profile; saved dietary and allergen rules are enforced by the authenticated backend.",
                 "get_menu": "Read a restaurant menu by original restaurant ID using price, rating or Jain filters. Do not provide dietary type or allergen profile fields; saved profile restrictions are enforced by the authenticated backend. Results preserve IDs, prices, dietary type, Jain suitability, allergens and ETA.",
                 "add_to_cart": "Add a canonical dish ID and quantity to the authenticated cart. Server checks current cart version, price, profile restrictions, restaurant availability and budget.",
+                "add_items_to_cart": "Atomically add a list of canonical dish IDs and quantities. Use menu IDs and ask one focused question first if a dish name is ambiguous. Server checks current authoritative prices, diet/Jain/allergens, availability, quantity and whole-cart budget; any failure leaves the cart unchanged.",
                 "view_cart": "Read the authoritative current cart including canonical IDs, quantities, prices, total, version and ETA.",
                 "update_cart_quantity": "Set a current cart line to an exact quantity by canonical dish ID.",
                 "remove_cart_item": "Remove one current cart line by canonical dish ID.",
                 "replace_cart_item": "Atomically replace a current cart line with another canonical dish ID from the same restaurant.",
+                "preview_order": "Create an authoritative, expiring preview of the current cart. This never places an order; the authenticated app asks the user to approve the exact returned preview.",
+                "track_order": "Read authoritative status for one canonical order ID. Delivery status is simulated; never cancel based on a status inquiry.",
+                "list_orders": "Read recent orders belonging to the authenticated user to resolve 'my last order'. Ask which order when several match.",
             }
             tools.append(StructuredTool(
                 name=name,
@@ -137,7 +174,13 @@ class MCPToolClient:
         return tools
 
 
-def _json_type(schema: dict[str, Any]):
+def _json_type(schema: dict[str, Any], definitions: dict[str, Any] | None = None):
+    definitions = definitions or {}
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/$defs/"):
+        definition = definitions.get(reference.removeprefix("#/$defs/"))
+        if isinstance(definition, dict):
+            return _json_type(definition, definitions)
     schema_type = schema.get("type")
     if isinstance(schema_type, list):
         non_null = [value for value in schema_type if value != "null"]
@@ -152,8 +195,33 @@ def _json_type(schema: dict[str, Any]):
     if schema_type == "boolean":
         return bool
     if schema_type == "array":
-        return list[_json_type(schema.get("items", {"type": "string"}))]
+        return list[_json_type(schema.get("items", {"type": "string"}), definitions)]
+    if schema_type == "object":
+        properties = schema.get("properties", {})
+        if not isinstance(properties, dict) or not properties:
+            return dict[str, Any]
+        required = set(schema.get("required", []))
+        fields = {
+            field_name: (
+                _json_type(definition, definitions),
+                ... if field_name in required else None,
+            )
+            for field_name, definition in properties.items()
+        }
+        model_name = "MCPObject_" + "_".join(sorted(properties))
+        return create_model(model_name, __config__=ConfigDict(extra="forbid"), **fields)
     return str
+
+
+def _plain_json(value: Any) -> Any:
+    """Convert dynamically validated nested tool inputs to JSON-native MCP arguments."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        return {key: _plain_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(item) for item in value]
+    return value
 
 
 def compact_tool_result(result: dict[str, Any], tool_name: str) -> str:
@@ -197,7 +265,7 @@ def compact_tool_result(result: dict[str, Any], tool_name: str) -> str:
             {key: item[key] for key in dish_fields if key in item}
             for item in dishes[:20] if isinstance(item, dict)
         ]
-    elif tool_name in {"view_cart", "add_to_cart", "update_cart_quantity", "remove_cart_item", "replace_cart_item"}:
+    elif tool_name in {"view_cart", "add_to_cart", "add_items_to_cart", "update_cart_quantity", "remove_cart_item", "replace_cart_item"}:
         cart = result.get("cart")
         safe = {"cart": None}
         if isinstance(cart, dict):
@@ -211,6 +279,37 @@ def compact_tool_result(result: dict[str, Any], tool_name: str) -> str:
             }
         if result.get("message"):
             safe["message"] = result["message"]
+    elif tool_name == "preview_order":
+        safe = {key: result[key] for key in (
+            "confirmation_id", "cart_version", "total", "currency", "eta_minutes", "expires_at",
+            "high_value", "additional_approval_required", "confirmed", "placed",
+        ) if key in result}
+        restaurant = result.get("restaurant")
+        address = result.get("address")
+        safe["restaurant"] = {key: restaurant[key] for key in ("restaurant_id", "name") if key in restaurant} if isinstance(restaurant, dict) else None
+        safe["address"] = {key: address[key] for key in ("line", "city") if key in address} if isinstance(address, dict) else None
+        safe["items"] = [
+            {key: item[key] for key in ("dish_id", "name", "quantity", "unit_price", "line_total") if key in item}
+            for item in result.get("items", [])[:40] if isinstance(item, dict)
+        ]
+    elif tool_name == "track_order":
+        fields = {"order_id", "total", "currency", "status", "eta_minutes", "estimated_delivery_at",
+                  "simulated_delivery", "cancellation_eligible", "delivery_notice"}
+        safe = {key: result[key] for key in fields if key in result}
+        restaurant = result.get("restaurant")
+        safe["restaurant"] = {key: restaurant[key] for key in ("restaurant_id", "name") if key in restaurant} if isinstance(restaurant, dict) else None
+        safe["items"] = [{key: item[key] for key in ("dish_id", "name", "quantity", "unit_price", "line_total") if key in item}
+                         for item in result.get("items", [])[:40] if isinstance(item, dict)]
+        safe["status_history"] = [{key: item[key] for key in ("status", "at") if key in item}
+                                  for item in result.get("status_history", [])[:20] if isinstance(item, dict)]
+    elif tool_name == "list_orders":
+        safe = {"orders": [{key: order[key] for key in (
+            "order_id", "restaurant", "items", "total", "currency", "status", "eta_minutes",
+            "estimated_delivery_at", "status_history", "cancellation_eligible", "simulated_delivery", "delivery_notice",
+        ) if key in order} for order in result.get("orders", [])[:20] if isinstance(order, dict)]}
+        resolved = result.get("resolved_order")
+        if isinstance(resolved, dict):
+            safe["resolved_order"] = json.loads(compact_tool_result(resolved, "track_order"))
     else:
         safe = {"error": {"code": "UNKNOWN_TOOL", "message": "The requested tool is not enabled."}}
     return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))

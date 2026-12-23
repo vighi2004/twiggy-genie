@@ -3,6 +3,8 @@ import logging
 import re
 import time
 import uuid
+import asyncio
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.mongodb import MongoDBSaver
+from langgraph.types import Command
 
 from app.agent.graph import build_configured_graph
 from app.config.settings import Settings
@@ -38,6 +41,13 @@ class ConversationNotFoundError(LookupError):
     """The conversation does not exist for the authenticated owner."""
 
 
+class ConversationPendingError(RuntimeError):
+    def __init__(self, pending: dict[str, Any], kind: str):
+        super().__init__("A confirmation is pending for this conversation.")
+        self.pending = pending
+        self.kind = kind
+
+
 @dataclass(frozen=True)
 class ConversationTurn:
     conversation_id: str
@@ -47,6 +57,14 @@ class ConversationTurn:
     cart_snapshot: dict[str, Any]
     metrics: dict[str, int | float | str]
     summary: str
+    status: str = "ready"
+    error_code: str | None = None
+    pending_confirmation: dict[str, Any] | None = None
+    placed_order: dict[str, Any] | None = None
+    pending_cancellation: dict[str, Any] | None = None
+    cancellation_result: dict[str, Any] | None = None
+    order_choices: list[dict[str, Any]] | None = None
+    tracking_result: dict[str, Any] | None = None
 
 
 def owner_scoped_thread_id(owner_id: str, conversation_id: str) -> str:
@@ -54,12 +72,72 @@ def owner_scoped_thread_id(owner_id: str, conversation_id: str) -> str:
     return hashlib.sha256(material).hexdigest()
 
 
+def _active_interrupt(snapshot: Any, kind: str = "order_approval") -> dict[str, Any] | None:
+    for task in getattr(snapshot, "tasks", ()):
+        for item in getattr(task, "interrupts", ()):
+            value = getattr(item, "value", None)
+            if isinstance(value, dict) and value.get("kind") == kind:
+                return value
+    return None
+
+
+def _preview_prompt(preview: dict[str, Any], stage: str) -> str:
+    items = preview.get("items", [])
+    lines = [f"{item.get('quantity')} × {item.get('name')} — ₹{item.get('line_total')}" for item in items if isinstance(item, dict)]
+    address = preview.get("address") or {}
+    total = preview.get("total")
+    eta = preview.get("eta_minutes")
+    if stage == "high_value":
+        return (f"Please separately approve this order above ₹2,000: " + "; ".join(lines) +
+                f". Total ₹{total}; deliver to "
+                f"{address.get('line', '')}, {address.get('city', '')}; estimated {eta} minutes.")
+    return ("Order preview: " + "; ".join(lines) + f". Total ₹{total}. Delivery to "
+            f"{address.get('line', '')}, {address.get('city', '')}. Estimated delivery: {eta} minutes. "
+            + ("A second separate approval is required because the total exceeds ₹2,000." if preview.get("high_value")
+               else "Approve this exact preview or reject it."))
+
+
+def _approval_message(status: str) -> str:
+    return {
+        "placed": "The order was placed successfully.",
+        "rejected": "The order preview was rejected. Nothing was placed.",
+        "expired": "This preview expired or became stale. Nothing was placed; review a fresh preview.",
+        "stale": "The cart or profile changed after preview. Nothing was placed; request a fresh preview.",
+        "failed": "The order could not be placed. Check the current cart and preview before trying again.",
+        "invalid": "The approval was invalid. Nothing was placed.",
+    }.get(status, "The approval could not be completed safely.")
+
+
+def _order_choices_prompt(choices: list[dict[str, Any]]) -> str:
+    lines = [f"{item.get('order_id')} — {item.get('restaurant', {}).get('name', 'order')} — {item.get('status')} — ₹{item.get('total')}"
+             for item in choices if isinstance(item, dict)]
+    return "I found multiple orders. Which one should I track? Please reply with an order ID: " + "; ".join(lines)
+
+
+def _cancellation_prompt(order: dict[str, Any]) -> str:
+    restaurant = order.get("restaurant") or {}
+    items = "; ".join(f"{item.get('quantity')} × {item.get('name')}" for item in order.get("items", []) if isinstance(item, dict))
+    return (f"Do you want me to cancel order {order.get('order_id')} from {restaurant.get('name')} "
+            f"({items}, total ₹{order.get('total')}, status {order.get('status')})? "
+            "Reply approve or reject. Delivery status is simulated.")
+
+
+def _cancellation_message(status: str) -> str:
+    return {
+        "cancelled": "The order was cancelled.",
+        "rejected": "Cancellation rejected. The order was not changed.",
+        "not_allowed": "The order is no longer eligible for cancellation.",
+        "failed": "Cancellation could not be completed. Check the current order status before trying again.",
+        "invalid": "The cancellation confirmation was invalid. The order was not changed.",
+    }.get(status, "The cancellation could not be completed safely.")
+
+
 class ConversationManager:
     """Owner-scoped short-term memory over a compiled LangGraph checkpointer."""
 
     def __init__(
         self, graph: Any, checkpointer: BaseCheckpointSaver, *, history_max_messages: int = 40,
-        history_token_budget: int = 6000, provider_url: str = "", model_name: str = "",
+        history_token_budget: int = 3000, provider_url: str = "", model_name: str = "",
     ):
         self.graph = graph
         self.checkpointer = checkpointer
@@ -67,6 +145,11 @@ class ConversationManager:
         self.history_token_budget = history_token_budget
         self.provider = urlparse(provider_url).hostname or "configured-provider"
         self.model_name = model_name
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, owner_id: str, conversation_id: str) -> asyncio.Lock:
+        key = owner_scoped_thread_id(owner_id, conversation_id)
+        return self._locks.setdefault(key, asyncio.Lock())
 
     def _config(self, owner_id: str, conversation_id: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": owner_scoped_thread_id(owner_id, conversation_id)}}
@@ -107,6 +190,7 @@ class ConversationManager:
             "provider": self.provider, "model": self.model_name, "input_tokens": 0,
             "output_tokens": 0, "model_calls": 0, "tool_calls": 0,
             "tool_latency_ms": 0, "request_latency_ms": 0,
+            "model_attempts": 0, "model_failures": 0, "model_latency_ms": 0, "pacing_wait_ms": 0,
         }
         graph_input: dict[str, Any] = {
             "owner_id": owner_id,
@@ -118,25 +202,188 @@ class ConversationManager:
             "mutation_calls": 0,
             "tool_signatures": [],
             "stop_reason": None,
+            "failure_code": None,
+            "approval_status": None,
+            "cancellation_status": None,
+            "placed_order": None,
+            "cancellation_result": None,
+            "tracking_result": None,
             "request_started_at": now,
             "metrics": metrics,
         }
         if is_new:
             graph_input.update({"conversation_context": {}, "conversation_summary": "",
                                 "pending_confirmation": None})
-        result = await self.graph.ainvoke(graph_input, config=self._config(owner_id, conversation_id))
-        await self._verify_owner(owner_id, conversation_id)
+        async with self._lock(owner_id, conversation_id):
+            # Recheck after acquiring the lock so reset/turn races cannot start from stale state.
+            if not is_new and not await self._verify_owner(owner_id, conversation_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            if not is_new:
+                current = await self.graph.aget_state(self._config(owner_id, conversation_id))
+                pending = current.values.get("pending_confirmation")
+                if pending and _active_interrupt(current):
+                    raise ConversationPendingError(pending, "approval")
+                pending_cancel = current.values.get("pending_cancellation")
+                if pending_cancel and _active_interrupt(current, "order_cancellation"):
+                    raise ConversationPendingError(pending_cancel, "cancellation")
+            result = await self.graph.ainvoke(graph_input, config=self._config(owner_id, conversation_id))
+            await self._verify_owner(owner_id, conversation_id)
+            snapshot = await self.graph.aget_state(self._config(owner_id, conversation_id))
+        pending = snapshot.values.get("pending_confirmation")
+        active = _active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation")
+        if active and pending:
+            response = _preview_prompt(pending.get("preview", {}), active.get("stage", "primary"))
+            status = "pending_approval"
+        elif active and snapshot.values.get("pending_cancellation"):
+            pending_cancel = snapshot.values["pending_cancellation"]
+            response = _cancellation_prompt(pending_cancel.get("order", {}))
+            status = "pending_cancellation"
+        else:
+            response = next((message.content for message in reversed(result.get("messages", []))
+                             if isinstance(message, AIMessage) and isinstance(message.content, str)), "")
+            status = "error" if result.get("failure_code") else result.get("approval_status") or "ready"
+            if result.get("stop_reason") == "ambiguous_order":
+                response = _order_choices_prompt(snapshot.values.get("order_choices", []))
+                status = "ambiguous_order"
+            elif result.get("stop_reason") == "order_choice_needed":
+                response = "Which order should I use? Please provide its order ID."
+                status = "ambiguous_order"
+            elif result.get("stop_reason") == "no_orders":
+                response = "I couldn't find an order in your account."
+                status = "ready"
+            elif result.get("cancellation_status"):
+                status = result["cancellation_status"]
+                response = _cancellation_message(status)
         final_message = next((message for message in reversed(result.get("messages", []))
                               if isinstance(message, AIMessage)), None)
         return ConversationTurn(
             conversation_id=conversation_id,
-            response=final_message.content if final_message and isinstance(final_message.content, str) else "",
+            response=response or (final_message.content if final_message and isinstance(final_message.content, str) else ""),
             messages=result.get("messages", []),
             context=result.get("conversation_context", {}),
             cart_snapshot=result.get("cart_snapshot", {}),
             metrics=result.get("metrics", metrics),
             summary=result.get("conversation_summary", ""),
+            status=status,
+            error_code=result.get("failure_code"),
+            pending_confirmation=pending if active else None,
+            placed_order=snapshot.values.get("placed_order"),
+            pending_cancellation=snapshot.values.get("pending_cancellation") if active and active.get("kind") == "order_cancellation" else None,
+            cancellation_result=snapshot.values.get("cancellation_result"),
+            order_choices=snapshot.values.get("order_choices"),
+            tracking_result=snapshot.values.get("tracking_result"),
         )
+
+    async def resume_approval(self, *, authenticated_owner_id: str, conversation_id: str,
+                              pending_preview_id: str, decision: str, stage: str) -> dict[str, Any]:
+        try:
+            canonical_id = str(uuid.UUID(conversation_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("conversation_id must be a UUID.") from error
+        owner_id = authenticated_owner_id
+        async with self._lock(owner_id, canonical_id):
+            if not await self._verify_owner(owner_id, canonical_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            config = self._config(owner_id, canonical_id)
+            current = await self.graph.aget_state(config)
+            active = _active_interrupt(current)
+            pending = current.values.get("pending_confirmation") or {}
+            if not active or not pending:
+                raise ValueError("No pending approval exists for this conversation.")
+            if pending.get("confirmation_id") != pending_preview_id:
+                raise ValueError("Pending preview identifier does not match.")
+            if active.get("stage") != stage:
+                raise ValueError("Approval stage is stale or already consumed.")
+            expiry = pending.get("preview", {}).get("expires_at")
+            expired = False
+            try:
+                expires_at = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+                expired = expires_at <= datetime.now(timezone.utc)
+            except (AttributeError, TypeError, ValueError):
+                expired = True
+            resume_decision = "expire" if expired else decision
+            result = await self.graph.ainvoke(
+                Command(resume={"pending_preview_id": pending_preview_id, "decision": resume_decision}),
+                config=config,
+            )
+            if not await self._verify_owner(owner_id, canonical_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            final = await self.graph.aget_state(config)
+            following_interrupt = _active_interrupt(final)
+            if following_interrupt:
+                next_stage = following_interrupt.get("stage")
+                return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
+                        "status": "pending_approval", "approval_stage": next_stage,
+                        "assistant_message": _preview_prompt(pending.get("preview", {}), next_stage),
+                        "preview": pending.get("preview", {})}
+            values = final.values
+            status = values.get("approval_status", "failed")
+            return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
+                    "status": status, "assistant_message": _approval_message(status),
+                    "order": values.get("placed_order"), "error_code": values.get("failure_code")}
+
+    async def resume_cancellation(self, *, authenticated_owner_id: str, conversation_id: str,
+                                  order_id: str, decision: str) -> dict[str, Any]:
+        try:
+            canonical_id = str(uuid.UUID(conversation_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("conversation_id must be a UUID.") from error
+        async with self._lock(authenticated_owner_id, canonical_id):
+            if not await self._verify_owner(authenticated_owner_id, canonical_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            config = self._config(authenticated_owner_id, canonical_id)
+            current = await self.graph.aget_state(config)
+            active = _active_interrupt(current, "order_cancellation")
+            pending = current.values.get("pending_cancellation") or {}
+            if not active or not pending:
+                raise ValueError("No pending cancellation exists for this conversation.")
+            if active.get("order_id") != order_id or pending.get("order_id") != order_id:
+                raise ValueError("Pending order ID does not match.")
+            result = await self.graph.ainvoke(Command(resume={"order_id": order_id, "decision": decision}), config=config)
+            if not await self._verify_owner(authenticated_owner_id, canonical_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            final = await self.graph.aget_state(config)
+            values = final.values
+            status = values.get("cancellation_status", "failed")
+            return {"conversation_id": canonical_id, "order_id": order_id, "status": status,
+                    "assistant_message": _cancellation_message(status),
+                    "cancellation": values.get("cancellation_result"),
+                    "error_code": values.get("failure_code")}
+
+    async def history(self, *, authenticated_owner_id: str, conversation_id: str) -> dict[str, Any]:
+        try:
+            canonical_id = str(uuid.UUID(conversation_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError("conversation_id must be a UUID.") from error
+        owner_id = authenticated_owner_id
+        async with self._lock(owner_id, canonical_id):
+            if not await self._verify_owner(owner_id, canonical_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            snapshot = await self.graph.aget_state(self._config(owner_id, canonical_id))
+        messages = []
+        for item in snapshot.values.get("messages", []):
+            kind = getattr(item, "type", "")
+            if kind in {"human", "ai"} and isinstance(getattr(item, "content", None), str):
+                messages.append({"role": "user" if kind == "human" else "assistant", "content": item.content})
+        assistants = [item["content"] for item in messages if item["role"] == "assistant"]
+        pending = snapshot.values.get("pending_confirmation")
+        active = _active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation")
+        pending_cancel = snapshot.values.get("pending_cancellation")
+        return {"conversation_id": canonical_id, "messages": messages,
+                "assistant_message": (_preview_prompt(pending.get("preview", {}), active.get("stage", "primary"))
+                                      if pending and active else _cancellation_prompt(pending_cancel.get("order", {}))
+                                      if pending_cancel and active and active.get("kind") == "order_cancellation"
+                                      else assistants[-1] if assistants else ""),
+                "status": ("pending_approval" if pending and active else "pending_cancellation"
+                           if pending_cancel and active and active.get("kind") == "order_cancellation"
+                           else snapshot.values.get("approval_status") or snapshot.values.get("cancellation_status") or "ready"),
+                "approval_stage": active.get("stage") if active else None,
+                "pending_confirmation": pending if active else None,
+                "pending_cancellation": pending_cancel if active and active.get("kind") == "order_cancellation" else None,
+                "order": snapshot.values.get("placed_order"),
+                "tracking": snapshot.values.get("tracking_result"),
+                "cart": snapshot.values.get("cart_snapshot", {}),
+                "catalog": snapshot.values.get("conversation_context", {})}
 
     async def reset(self, *, authenticated_owner_id: str, conversation_id: str) -> None:
         try:
@@ -145,7 +392,10 @@ class ConversationManager:
             raise ValueError("conversation_id must be a UUID.") from error
         if not await self._verify_owner(authenticated_owner_id, canonical_id):
             raise ConversationNotFoundError("Conversation not found for this user.")
-        await self.checkpointer.adelete_thread(owner_scoped_thread_id(authenticated_owner_id, canonical_id))
+        async with self._lock(authenticated_owner_id, canonical_id):
+            if not await self._verify_owner(authenticated_owner_id, canonical_id):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            await self.checkpointer.adelete_thread(owner_scoped_thread_id(authenticated_owner_id, canonical_id))
 
 
 @contextmanager

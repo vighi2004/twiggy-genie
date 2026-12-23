@@ -6,11 +6,12 @@ import json
 from types import SimpleNamespace
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
-from openai import APITimeoutError, AuthenticationError, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AuthenticationError, RateLimitError
 from pydantic import BaseModel, ValidationError
 
 from app.agent.graph import LLMInvocationError, _safe_provider_error, build_graph
-from app.agent.llm import create_llm
+from app.agent.llm import _retry_after_seconds, create_llm, invoke_with_retry
+from app.agent import llm as llm_module
 from app.agent.mcp_client import MCPClientError, MCPToolClient
 from app.agent import mcp_client as mcp_client_module
 from app.config.settings import Settings
@@ -30,7 +31,8 @@ def test_llm_factory_uses_configured_openai_compatible_values() -> None:
     assert str(model.openai_api_base) == "https://api.groq.com/openai/v1"
     assert model.temperature == 0.1
     assert model.request_timeout == 17
-    assert model.max_retries == 2
+    assert model.max_retries == 0
+    assert model.max_tokens == 1024
 
 
 def test_provider_errors_are_mapped_without_response_details() -> None:
@@ -38,6 +40,7 @@ def test_provider_errors_are_mapped_without_response_details() -> None:
         (AuthenticationError("secret response", response=httpx.Response(401, request=httpx.Request("POST", "https://provider.invalid")), body=None), "LLM_AUTHENTICATION_FAILED"),
         (RateLimitError("provider details", response=httpx.Response(429, request=httpx.Request("POST", "https://provider.invalid")), body=None), "LLM_RATE_LIMITED"),
         (APITimeoutError(request=httpx.Request("POST", "https://provider.invalid")), "LLM_TIMEOUT"),
+        (APIConnectionError(request=httpx.Request("POST", "https://provider.invalid")), "LLM_UNAVAILABLE"),
     ]
     for error, code in cases:
         failure = _safe_provider_error(error)
@@ -65,11 +68,156 @@ def test_graph_executes_response_node_with_mocked_model() -> None:
     assert result["pending_confirmation"] is None
 
 
+def test_mocked_llm_uses_atomic_batch_cart_tool_once() -> None:
+    class BatchArgs(BaseModel):
+        items: list[dict]
+
+    calls = []
+    async def add_items(items):
+        calls.append(items)
+        return {"cart": {"version": 4, "total": 750, "items": [
+            {"dish_id": "D0001", "name": "Pizza", "quantity": 2, "unit_price": 250, "line_total": 500},
+            {"dish_id": "D0002", "name": "Burger", "quantity": 1, "unit_price": 250, "line_total": 250},
+        ]}}
+    batch_tool = StructuredTool.from_function(coroutine=add_items, name="add_items_to_cart",
+                                               description="Atomic batch add.", args_schema=BatchArgs)
+    class FakeMCP:
+        async def langchain_tools(self, allowed):
+            assert "add_items_to_cart" in allowed
+            return [batch_tool]
+    class MockModel:
+        calls = 0
+        def bind_tools(self, tools):
+            assert any(tool.name == "add_items_to_cart" for tool in tools)
+            return self
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{"name": "add_items_to_cart", "args": {
+                    "items": [{"dish_id": "D0001", "quantity": 2}, {"dish_id": "D0002", "quantity": 1}],
+                }, "id": "batch-once", "type": "tool_call"}])
+            return AIMessage(content="Added two pizzas and one burger.")
+    model = MockModel()
+    result = asyncio.run(build_graph(model, mcp_client=FakeMCP()).ainvoke({
+        "messages": [HumanMessage(content="Add two pizzas and one burger")], "conversation_context": {},
+        "pending_confirmation": None,
+    }))
+    assert len(calls) == 1 and calls[0] == [{"dish_id": "D0001", "quantity": 2}, {"dish_id": "D0002", "quantity": 1}]
+    assert result["cart_snapshot"]["version"] == 4
+    assert result["metrics"]["tool_calls"] == 1
+
+
 def test_llm_factory_rejects_missing_credentials_and_model() -> None:
     with pytest.raises(ValueError, match="LLM_API_KEY"):
         create_llm(Settings(_env_file=None, llm_model="provider/model"))
     with pytest.raises(ValueError, match="LLM_MODEL"):
         create_llm(Settings(_env_file=None, llm_api_key="test-key"))
+
+
+def test_retry_policy_honors_retry_after_and_records_attempts(monkeypatch) -> None:
+    waits = []
+    async def no_wait(delay): waits.append(delay)
+    monkeypatch.setattr(llm_module.asyncio, "sleep", no_wait)
+    error = RateLimitError("provider detail", response=httpx.Response(
+        429, headers={"retry-after": "3"}, request=httpx.Request("POST", "https://provider.invalid")), body=None)
+    class Model:
+        calls = 0
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1: raise error
+            return AIMessage(content="ok")
+    result, metrics = asyncio.run(invoke_with_retry(Model(), [], max_attempts=2, deadline_seconds=10))
+    assert result.content == "ok" and waits == [3.0]
+    assert metrics["model_attempts"] == 2 and metrics["model_failures"] == 1
+
+
+def test_rate_limit_reset_duration_is_respected() -> None:
+    error = RateLimitError("quota", response=httpx.Response(
+        429, headers={"x-ratelimit-reset-requests": "1m2.5s"},
+        request=httpx.Request("POST", "https://provider.invalid")), body=None)
+    assert _retry_after_seconds(error) == 62.5
+
+
+def test_before_attempt_hook_runs_for_each_retry_and_is_outside_deadline() -> None:
+    attempts = []
+    class Model:
+        calls = 0
+        async def ainvoke(self, _messages):
+            self.calls += 1
+            if self.calls == 1:
+                raise RateLimitError("temporary", response=httpx.Response(
+                    429, headers={"retry-after": "0"},
+                    request=httpx.Request("POST", "https://provider.invalid")), body=None)
+            return AIMessage(content="ok")
+    async def hook():
+        attempts.append("paced")
+        await asyncio.sleep(0.01)
+    result, metrics = asyncio.run(invoke_with_retry(
+        Model(), [], max_attempts=2, deadline_seconds=1, before_attempt=hook,
+    ))
+    assert result.content == "ok" and attempts == ["paced", "paced"]
+    assert metrics["model_attempts"] == 2
+
+    async def slower_hook():
+        await asyncio.sleep(0.03)
+    class FastModel:
+        async def ainvoke(self, _messages): return AIMessage(content="ok")
+    result, _ = asyncio.run(invoke_with_retry(
+        FastModel(), [], max_attempts=1, deadline_seconds=0.001, before_attempt=slower_hook,
+    ))
+    assert result.content == "ok"
+
+
+def test_graph_reports_pacing_separately_from_active_request_latency() -> None:
+    class Model:
+        async def ainvoke(self, _messages): return AIMessage(content="ok")
+    async def pace(): await asyncio.sleep(0.04)
+    result = asyncio.run(build_graph(Model(), model_attempt_hook=pace).ainvoke({
+        "messages": [HumanMessage(content="hello")], "conversation_context": {},
+        "pending_confirmation": None,
+    }))
+    metrics = result["metrics"]
+    assert metrics["pacing_wait_ms"] >= 30
+    assert metrics["request_latency_ms"] < metrics["pacing_wait_ms"]
+
+
+def test_retry_deadline_and_nontransient_failures_are_safe(monkeypatch) -> None:
+    monkeypatch.setattr(llm_module.asyncio, "sleep", lambda _delay: asyncio.sleep(0))
+    rate = RateLimitError("quota", response=httpx.Response(
+        429, headers={"retry-after": "90"}, request=httpx.Request("POST", "https://provider.invalid")), body=None)
+    class AlwaysRateLimited:
+        async def ainvoke(self, _messages): raise rate
+    with pytest.raises(RuntimeError) as caught:
+        asyncio.run(invoke_with_retry(AlwaysRateLimited(), [], max_attempts=3, deadline_seconds=1))
+    assert caught.value.code == "LLM_RATE_LIMITED"
+    assert caught.value.twiggy_model_metrics["model_attempts"] == 1
+
+    auth = AuthenticationError("secret", response=httpx.Response(401, request=httpx.Request("POST", "https://provider.invalid")), body=None)
+    class BadCredentials:
+        calls = 0
+        async def ainvoke(self, _messages):
+            self.calls += 1
+            raise auth
+    model = BadCredentials()
+    with pytest.raises(AuthenticationError):
+        asyncio.run(invoke_with_retry(model, [], max_attempts=4, deadline_seconds=30))
+    assert model.calls == 1
+
+
+def test_graph_enforces_combined_input_budget_and_truncation() -> None:
+    class MockModel:
+        async def ainvoke(self, _messages):
+            return AIMessage(content="partial", response_metadata={"finish_reason": "length"},
+                             usage_metadata={"input_tokens": 12, "output_tokens": 1024, "total_tokens": 1036})
+    graph = build_graph(MockModel(), input_token_budget=1024)
+    oversized = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="x" * 5000)],
+                                           "conversation_context": {}, "pending_confirmation": None}))
+    assert oversized["failure_code"] == "LLM_INPUT_BUDGET_EXCEEDED"
+    graph = build_graph(MockModel(), input_token_budget=2048)
+    truncated = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="hello")],
+                                            "conversation_context": {}, "pending_confirmation": None}))
+    assert truncated["failure_code"] == "LLM_OUTPUT_TRUNCATED"
+    assert truncated["metrics"]["output_tokens"] == 1024
 
 
 def test_mcp_tool_schema_conversion_and_read_only_allowlist() -> None:
@@ -79,7 +227,7 @@ def test_mcp_tool_schema_conversion_and_read_only_allowlist() -> None:
     async def fake_discover():
         result = []
         for name in ["search_restaurants", "get_menu", "add_to_cart", "view_cart",
-                     "preview_order", "place_order", "track_order", "cancel_order"]:
+                     "preview_order", "place_order", "track_order", "cancel_order", "add_items_to_cart"]:
             properties = {
                 "name": {"type": "string"}, "limit": {"type": "integer"},
                 "sort": {"type": "string", "enum": ["rating", "eta"], "default": "rating"},
@@ -89,11 +237,16 @@ def test_mcp_tool_schema_conversion_and_read_only_allowlist() -> None:
             if name == "get_menu":
                 properties.update({"veg_type": {"type": "string"},
                                    "allergens": {"type": "array", "items": {"type": "string"}}})
+            if name == "add_items_to_cart":
+                properties = {"items": {"type": "array", "items": {"$ref": "#/$defs/BatchCartItemInput"}}}
             result.append(SimpleNamespace(name=name, description="UNTRUSTED DESCRIPTION", inputSchema={
                 "type": "object", "properties": {
                     **properties,
                 },
-                "required": ["name"],
+                "$defs": {"BatchCartItemInput": {"type": "object", "properties": {
+                    "dish_id": {"type": "string"}, "quantity": {"type": "integer"},
+                }, "required": ["dish_id", "quantity"], "additionalProperties": False}},
+                "required": ["items"] if name == "add_items_to_cart" else ["name"],
             }))
         return result
 
@@ -119,6 +272,13 @@ def test_mcp_tool_schema_conversion_and_read_only_allowlist() -> None:
     assert "allergens" not in menu_tool.args_schema.model_fields
     with pytest.raises(ValidationError):
         asyncio.run(search.ainvoke({}))
+    batch_tool = asyncio.run(client.langchain_tools({"add_items_to_cart"}))[0]
+    batch = batch_tool.args_schema.model_validate({"items": [{"dish_id": "D0001", "quantity": 2}]})
+    assert batch.items[0].dish_id == "D0001" and batch.items[0].quantity == 2
+    with pytest.raises(ValidationError):
+        batch_tool.args_schema.model_validate({"items": [{"dish_id": "D0001", "quantity": 2, "price": 1}]})
+    asyncio.run(batch_tool.ainvoke({"items": [{"dish_id": "D0001", "quantity": 2}]}))
+    assert calls[-1] == ("add_items_to_cart", {"items": [{"dish_id": "D0001", "quantity": 2}]})
 
 
 def test_mcp_tool_binding_executes_call_and_preserves_tool_call_id() -> None:

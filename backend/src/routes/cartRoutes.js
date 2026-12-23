@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/authenticate.js';
-import { addDish, clearCart, removeDish, replaceDish, updateQuantity, viewCart } from '../services/cartService.js';
+import { addDish, addDishesBatch, clearCart, removeDish, replaceDish, updateQuantity, viewCart } from '../services/cartService.js';
 
 const router = Router();
 router.use(authenticate);
@@ -14,6 +14,13 @@ router.post('/items', async (request, response, next) => {
   try {
     if (!validBody(request.body, ['dish_id', 'quantity', 'version'])) return response.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Only dish_id, quantity, and version are accepted.' } });
     return response.status(200).json({ cart: await addDish(request.user, request.body.dish_id, request.body.quantity, request.body.version) });
+  } catch (error) { return next(error); }
+});
+router.post('/items/batch', async (request, response, next) => {
+  try {
+    if (!validBody(request.body, ['items', 'version', 'mutation_id'])) return response.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Only items, version, and mutation_id are accepted.' } });
+    if (!Array.isArray(request.body.items) || request.body.items.some((item) => !validBody(item, ['dish_id', 'quantity']))) return response.status(400).json({ error: { code: 'INVALID_INPUT', message: 'Each item must contain only dish_id and quantity.' } });
+    return response.json({ cart: await addDishesBatch(request.user, request.body.items, request.body.version, request.body.mutation_id) });
   } catch (error) { return next(error); }
 });
 router.patch('/items/:dishId', async (request, response, next) => {

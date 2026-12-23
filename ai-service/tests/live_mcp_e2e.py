@@ -28,7 +28,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_TOOLS = {
     "search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order",
-    "place_order", "track_order", "cancel_order",
+    "place_order", "track_order", "cancel_order", "list_orders",
 }
 
 
@@ -130,6 +130,7 @@ async def _run(base_url: str, api_process: subprocess.Popen) -> None:
                     "add_to_cart": {"dish_id"}, "view_cart": set(), "preview_order": set(),
                     "place_order": {"confirmation_id"}, "track_order": {"order_id"},
                     "cancel_order": {"order_id"},
+                    "list_orders": set(),
                 }
                 for name, tool in by_name.items():
                     assert tool.outputSchema is not None, f"{name} output schema missing"
@@ -227,6 +228,8 @@ async def _run(base_url: str, api_process: subprocess.Popen) -> None:
                 assert tracked["eta_minutes"] == placed["eta_minutes"]
                 assert tracked["status_history"][0]["status"] == "PLACED"
                 assert tracked["cancellation_eligible"] is True
+                recent_orders = await _call(owner, "list_orders", {})
+                assert any(order["order_id"] == placed["order_id"] for order in recent_orders["orders"])
                 foreign_order = await _call(foreign, "track_order", {"order_id": placed["order_id"]})
                 assert foreign_order["error"]["code"] == "ORDER_NOT_FOUND"
                 cancelled = await _call(owner, "cancel_order", {"order_id": placed["order_id"]})

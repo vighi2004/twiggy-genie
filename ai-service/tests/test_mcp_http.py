@@ -278,6 +278,7 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                     "search_restaurants": {"name", "city", "cuisine", "dietary_preference", "price_band", "min_rating", "availability", "max_distance_km", "max_eta_minutes", "sort", "page", "limit"},
                     "get_menu": {"restaurant_id", "veg_type", "jain", "allergens", "min_price", "max_price", "min_rating", "page", "limit"},
                     "add_to_cart": {"dish_id", "quantity"},
+                    "add_items_to_cart": {"items"},
                     "view_cart": set(),
                     "preview_order": set(),
                     "place_order": {"confirmation_id"},
@@ -286,11 +287,13 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                     "update_cart_quantity": {"dish_id", "quantity"},
                     "remove_cart_item": {"dish_id"},
                     "replace_cart_item": {"old_dish_id", "new_dish_id", "quantity"},
+                    "list_orders": set(),
                 }
                 expected_outputs = {
                     "search_restaurants": {"restaurants", "page", "limit", "total", "pages", "message", "error"},
                     "get_menu": {"restaurant", "dishes", "page", "limit", "total", "pages", "message", "error"},
                     "add_to_cart": {"cart", "message", "error"},
+                    "add_items_to_cart": {"cart", "message", "error"},
                     "view_cart": {"cart", "message", "error"},
                     "preview_order": {"confirmation_id", "cart_version", "restaurant", "address", "items", "total", "currency", "eta_minutes", "expires_at", "high_value", "additional_approval_required", "confirmed", "placed", "error"},
                     "place_order": {"order_id", "restaurant", "items", "status", "total", "currency", "eta_minutes", "placed_at", "estimated_delivery_at", "status_history", "cancellation_eligible", "placed", "additional_approval_required", "error"},
@@ -299,6 +302,7 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                     "update_cart_quantity": {"cart", "message", "error"},
                     "remove_cart_item": {"cart", "message", "error"},
                     "replace_cart_item": {"cart", "message", "error"},
+                    "list_orders": {"orders", "error"},
                 }
                 for tool in tools.tools:
                     assert set(tool.inputSchema["properties"]) == expected_inputs[tool.name]

@@ -10,6 +10,7 @@ const cartSchema = new mongoose.Schema({
   restaurantId: { type: String, default: null, match: /^R\d{3}$/ },
   items: { type: [cartItemSchema], default: [] },
   version: { type: Number, required: true, default: 0, min: 0, validate: Number.isInteger },
+  mutationIds: { type: [String], default: [] },
 }, { timestamps: true, strict: 'throw' });
 
 export default mongoose.models.Cart || mongoose.model('Cart', cartSchema);

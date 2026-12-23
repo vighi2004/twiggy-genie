@@ -1,4 +1,5 @@
 import re
+from uuid import uuid4
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -53,6 +54,12 @@ class CartToolOutput(BaseModel):
     cart: CartSummary | None = None
     message: str | None = None
     error: ToolError | None = None
+
+
+class BatchCartItemInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dish_id: str = Field(pattern=r"^D\d{4}$")
+    quantity: StrictInt = Field(ge=1, le=99)
 
 
 class PreviewItem(BaseModel):
@@ -164,6 +171,28 @@ class TrackOrderOutput(BaseModel):
     error: ToolError | None = None
 
 
+class OrderHistoryItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    order_id: str
+    restaurant: OrderRestaurantSummary
+    items: list[OrderItemSummary]
+    total: int | float
+    currency: Literal["INR"] = "INR"
+    status: OrderStatus
+    eta_minutes: int
+    estimated_delivery_at: str | None = None
+    status_history: list[OrderStatusHistoryItem]
+    cancellation_eligible: bool
+    simulated_delivery: bool = True
+    delivery_notice: str
+
+
+class ListOrdersOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    orders: list[OrderHistoryItem] = Field(default_factory=list)
+    error: ToolError | None = None
+
+
 class CancelOrderOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -249,6 +278,26 @@ async def add_to_cart(dish_id: str, quantity: StrictInt = 1) -> CartToolOutput:
             "/api/cart/items",
             json={"dish_id": dish_id, "quantity": quantity, "version": version},
         )
+        return CartToolOutput(cart=_cart_summary(result["cart"]))
+    except BackendApiError as error:
+        return _cart_error(error.code, error.message)
+    except (KeyError, TypeError, ValueError):
+        return _cart_error("INVALID_BACKEND_RESPONSE", "The cart API returned an invalid response.")
+
+
+@mcp_server.tool(name="add_items_to_cart", description="Add several canonical menu dish IDs and positive quantities in one atomic cart change. Use only IDs from the current menu. If the name maps to multiple menu dishes, ask which one first. Every item must pass current profile, Jain, allergen, open restaurant, city, quantity and whole-cart budget checks. The whole batch fails unchanged if any item fails.", structured_output=True)
+async def add_items_to_cart(items: list[BatchCartItemInput]) -> CartToolOutput:
+    """Apply a validated multi-item addition once against the observed cart version."""
+    try:
+        current_result = await backend_request("GET", "/api/cart")
+        current_cart = current_result["cart"]
+        version = current_cart["version"]
+        if not isinstance(version, int) or version < 0:
+            return _cart_error("INVALID_BACKEND_RESPONSE", "The cart API returned an invalid version.")
+        result = await backend_request("POST", "/api/cart/items/batch", json={
+            "items": [item.model_dump() for item in items], "version": version,
+            "mutation_id": uuid4().hex,
+        })
         return CartToolOutput(cart=_cart_summary(result["cart"]))
     except BackendApiError as error:
         return _cart_error(error.code, error.message)
@@ -459,6 +508,42 @@ async def track_order(order_id: str) -> TrackOrderOutput:
         return TrackOrderOutput(status_history=[], error=ToolError(
             code="INVALID_BACKEND_RESPONSE", message="The tracking API returned an invalid response."
         ))
+
+
+@mcp_server.tool(
+    name="list_orders",
+    description=("List the authenticated user's recent simulated orders to resolve phrases such as 'my last order'. "
+                 "Returns canonical order IDs and authoritative status summaries; multiple matches require clarification."),
+    structured_output=True,
+)
+async def list_orders() -> ListOrdersOutput:
+    """Read recent orders for the principal authenticated by the MCP bearer."""
+    try:
+        result = await backend_request("GET", "/api/orders")
+        orders = result.get("orders")
+        if not isinstance(orders, list):
+            raise ValueError("invalid orders")
+        return ListOrdersOutput(orders=[OrderHistoryItem(
+            order_id=order["order_id"],
+            restaurant=OrderRestaurantSummary(restaurant_id=order["restaurant"]["id"], name=order["restaurant"]["name"]),
+            items=[_order_item_summary(item) for item in order["items"]],
+            total=order["total"], currency=order["currency"], status=order["status"],
+            eta_minutes=order["eta_minutes"],
+            estimated_delivery_at=order["estimated_delivery_at"].isoformat() if hasattr(order["estimated_delivery_at"], "isoformat") else str(order["estimated_delivery_at"]),
+            status_history=[OrderStatusHistoryItem(status=item["status"],
+                at=item["at"].isoformat() if hasattr(item["at"], "isoformat") else str(item["at"]))
+                for item in order["status_history"]],
+            cancellation_eligible=order.get("cancellation_eligible", order["status"] in {"PLACED", "ACCEPTED", "PREPARING"}),
+            simulated_delivery=order.get("simulated_delivery", True),
+            delivery_notice=order.get("delivery_notice", "Delivery status is simulated."),
+        ) for order in orders[:100]])
+    except BackendApiError as error:
+        return ListOrdersOutput(error=ToolError(code=error.code, message=error.message))
+    except KeyError as error:
+        field = error.args[0] if error.args else "required field"
+        return ListOrdersOutput(error=ToolError(code="INVALID_BACKEND_RESPONSE", message=f"The order history API omitted {field}."))
+    except (TypeError, ValueError):
+        return ListOrdersOutput(error=ToolError(code="INVALID_BACKEND_RESPONSE", message="The order history API returned an invalid response."))
 
 
 @mcp_server.tool(

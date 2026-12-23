@@ -224,6 +224,51 @@ try {
     if (eligibleDish) { openRestaurant = candidate; break; }
   }
   assert.ok(openRestaurant && eligibleDish, 'Atlas needs an open Pune restaurant with an eggetarian soy-free dish');
+  const batchCandidate = await Dish.findOne({ restaurant_id: openRestaurant.id, id: { $ne: eligibleDish.id }, veg_type: { $in: ['veg', 'egg'] }, allergens: { $nin: ['soy'] } }).lean();
+  assert.ok(batchCandidate, 'Atlas needs a second eligible dish in the same restaurant for batch coverage');
+  const batchAccount = await jsonRequest(baseUrl, '/api/eval/token', { method: 'POST', body: { diet: 'eggetarian', allergens: ['soy'], city: 'Pune', budget: 100000 } });
+  assert.equal(batchAccount.status, 200); const batchUserId = rememberTokenUser(batchAccount.data.token);
+  const batchStart = (await jsonRequest(baseUrl, '/api/cart', { token: batchAccount.data.token })).data.cart;
+  const batchMutationId = randomUUID().replaceAll('-', '');
+  const batch = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: batchAccount.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 2 }, { dish_id: batchCandidate.id, quantity: 1 }], version: batchStart.version, mutation_id: batchMutationId,
+  } });
+  assert.equal(batch.status, 200); assert.equal(batch.data.cart.items.length, 2); assert.equal(batch.data.cart.version, batchStart.version + 1);
+  assert.equal(batch.data.cart.total, eligibleDish.price * 2 + batchCandidate.price);
+  const batchPreview = await jsonRequest(baseUrl, '/api/orders/preview', { method: 'POST', token: batchAccount.data.token, body: {} });
+  assert.equal(batchPreview.status, 200);
+  const followupBatch = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: batchAccount.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 1 }], version: batch.data.cart.version, mutation_id: randomUUID().replaceAll('-', ''),
+  } });
+  assert.equal(followupBatch.status, 200);
+  assert.ok((await Confirmation.findOne({ id: batchPreview.data.preview.confirmation_id, userId: batchUserId })).consumedAt);
+  const replay = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: batchAccount.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 2 }, { dish_id: batchCandidate.id, quantity: 1 }], version: batchStart.version, mutation_id: batchMutationId,
+  } });
+  assert.equal(replay.status, 409); assert.equal(replay.data.error.code, 'DUPLICATE_MUTATION');
+  const mixedFailure = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: batchAccount.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 1 }, { dish_id: 'D9999', quantity: 1 }], version: followupBatch.data.cart.version, mutation_id: randomUUID().replaceAll('-', ''),
+  } });
+  assert.equal(mixedFailure.status, 404);
+  const batchUnchanged = (await jsonRequest(baseUrl, '/api/cart', { token: batchAccount.data.token })).data.cart;
+  assert.equal(batchUnchanged.version, followupBatch.data.cart.version); assert.deepEqual(batchUnchanged.items, followupBatch.data.cart.items);
+  const staleBatch = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: batchAccount.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 1 }], version: batchStart.version, mutation_id: randomUUID().replaceAll('-', ''),
+  } });
+  assert.equal(staleBatch.status, 409); assert.equal(staleBatch.data.error.code, 'CART_VERSION_CONFLICT');
+  const foreignBatch = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: secondSignup.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 1 }], version: followupBatch.data.cart.version, mutation_id: randomUUID().replaceAll('-', ''),
+  } });
+  assert.notEqual(foreignBatch.status, 200);
+  const budgetUser = await User.findById(batchUserId); budgetUser.defaultBudget = 1; await budgetUser.save();
+  const budgetBatch = await jsonRequest(baseUrl, '/api/cart/items/batch', { method: 'POST', token: batchAccount.data.token, body: {
+    items: [{ dish_id: eligibleDish.id, quantity: 1 }], version: followupBatch.data.cart.version, mutation_id: randomUUID().replaceAll('-', ''),
+  } });
+  assert.equal(budgetBatch.status, 409); assert.equal(budgetBatch.data.error.code, 'BUDGET_EXCEEDED');
+  const stillUnchanged = await Cart.findOne({ userId: batchUserId }).lean();
+  assert.equal(stillUnchanged.version, followupBatch.data.cart.version);
+  assert.deepEqual(stillUnchanged.items.map((item) => ({ dishId: item.dishId, quantity: item.quantity })),
+    followupBatch.data.cart.items.map((item) => ({ dishId: item.dish_id, quantity: item.quantity })));
   const cartRead = await jsonRequest(baseUrl, '/api/cart', { token: login.data.token });
   assert.equal(cartRead.status, 200); assert.equal(cartRead.data.cart.version, 0);
   const add = await jsonRequest(baseUrl, '/api/cart/items', { method: 'POST', token: login.data.token, body: { dish_id: eligibleDish.id, quantity: 2, version: 0 } });
