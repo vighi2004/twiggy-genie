@@ -4,12 +4,12 @@ import pytest
 import httpx
 import json
 from types import SimpleNamespace
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from openai import APIConnectionError, APITimeoutError, AuthenticationError, RateLimitError
 from pydantic import BaseModel, ValidationError
 
-from app.agent.graph import LLMInvocationError, _safe_provider_error, build_graph
+from app.agent.graph import LLMInvocationError, _malformed_tool_message_count, _safe_provider_error, build_graph
 from app.agent.llm import _retry_after_seconds, create_llm, invoke_with_retry
 from app.agent import llm as llm_module
 from app.agent.mcp_client import MCPClientError, MCPToolClient
@@ -204,7 +204,7 @@ def test_retry_deadline_and_nontransient_failures_are_safe(monkeypatch) -> None:
     assert model.calls == 1
 
 
-def test_graph_enforces_combined_input_budget_and_truncation() -> None:
+def test_graph_enforces_combined_input_budget_and_truncation(caplog) -> None:
     class MockModel:
         async def ainvoke(self, _messages):
             return AIMessage(content="partial", response_metadata={"finish_reason": "length"},
@@ -213,11 +213,56 @@ def test_graph_enforces_combined_input_budget_and_truncation() -> None:
     oversized = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="x" * 5000)],
                                            "conversation_context": {}, "pending_confirmation": None}))
     assert oversized["failure_code"] == "LLM_INPUT_BUDGET_EXCEEDED"
+    assert oversized["metrics"]["estimated_input_tokens"] > 1024
+    assert oversized["metrics"]["history_message_count"] == 1
     graph = build_graph(MockModel(), input_token_budget=2048)
     truncated = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="hello")],
                                             "conversation_context": {}, "pending_confirmation": None}))
     assert truncated["failure_code"] == "LLM_OUTPUT_TRUNCATED"
     assert truncated["metrics"]["output_tokens"] == 1024
+
+
+def test_model_stop_logs_sanitized_provider_status_retry_and_prompt_size(caplog) -> None:
+    response = httpx.Response(429, headers={"retry-after": "37", "x-ratelimit-limit-tokens": "250000",
+                                           "x-ratelimit-remaining-tokens": "120000"},
+                              request=httpx.Request("POST", "https://provider.invalid/v1/chat/completions"))
+    failure = RateLimitError("private provider body", response=response, body=None)
+
+    class LimitedModel:
+        async def ainvoke(self, _messages):
+            raise failure
+
+    graph = build_graph(LimitedModel(), provider_url="https://api.groq.com/openai/v1",
+                        model_name="mock/gpt", max_model_attempts=1)
+    with caplog.at_level("WARNING"):
+        result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="safe test prompt")],
+                                            "conversation_context": {}, "pending_confirmation": None}))
+    event = next(record for record in caplog.records if record.message == "Agent model request stopped")
+    assert result["failure_code"] == "LLM_RATE_LIMITED"
+    assert event.error_code == "LLM_RATE_LIMITED"
+    assert event.model == "mock/gpt"
+    assert event.estimated_input_tokens > 0
+    assert event.history_message_count == 1
+    assert event.malformed_tool_message_count == 0
+    assert event.provider_http_status == 429
+    assert event.provider_retry_after_seconds == 37
+    assert event.provider_error_type == "RateLimitError"
+    assert event.provider_tokens_per_minute_limit == 250000
+    assert event.provider_tokens_remaining == 120000
+    assert "private provider body" not in caplog.text
+    assert "provider.invalid" not in caplog.text
+
+
+def test_tool_history_diagnostic_detects_missing_and_orphan_tool_results() -> None:
+    valid = [AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {}, "id": "call-1"}]),
+             ToolMessage(content="{}", tool_call_id="call-1")]
+    missing = [AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {}, "id": "call-2"}])]
+    orphan = [ToolMessage(content="{}", tool_call_id="call-3")]
+    missing_id = [AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {}, "id": ""}])]
+    assert _malformed_tool_message_count(valid) == 0
+    assert _malformed_tool_message_count(missing) == 1
+    assert _malformed_tool_message_count(orphan) == 1
+    assert _malformed_tool_message_count(missing_id) == 1
 
 
 def test_mcp_tool_schema_conversion_and_read_only_allowlist() -> None:
@@ -495,6 +540,90 @@ def test_graph_stops_repeated_calls_and_enforces_model_limit() -> None:
     }))
     assert result["stop_reason"] == "model_iteration_limit"
     assert result["metrics"]["model_calls"] == 1
+
+
+def test_graph_recovers_once_from_transient_read_error_and_logs_safe_diagnostics(caplog) -> None:
+    from app.agent.graph import build_graph
+    from langchain_core.tools import StructuredTool
+
+    calls = 0
+
+    async def search(city: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise MCPClientError("BACKEND_TIMEOUT", "timeout")
+        return {"restaurants": [{"restaurant_id": "R001", "name": "Dosa House", "city": city}]}
+
+    class SearchArgs(BaseModel):
+        city: str
+
+    tool = StructuredTool.from_function(coroutine=search, name="search_restaurants", description="safe", args_schema=SearchArgs)
+
+    class Client:
+        async def langchain_tools(self, _allowed):
+            return [tool]
+
+    class RecoveringModel:
+        invocations = 0
+
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.invocations += 1
+            prior_tool = next((item for item in reversed(messages) if getattr(item, "tool_call_id", None)), None)
+            if prior_tool is None or json.loads(prior_tool.content).get("error", {}).get("code") == "BACKEND_TIMEOUT":
+                return AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {"city": "Pune"},
+                                                           "id": f"search-{self.invocations}", "type": "tool_call"}])
+            return AIMessage(content="Dosa House is available.")
+
+    result = asyncio.run(build_graph(RecoveringModel(), mcp_client=Client()).ainvoke({
+        "messages": [HumanMessage(content="Find a place in Pune")], "conversation_context": {},
+        "pending_confirmation": None,
+    }))
+    assert calls == 2
+    assert result.get("stop_reason") is None
+    assert "Dosa House" in result["messages"][-1].content
+    assert "Agent MCP tool returned an error" in caplog.text
+    assert any(getattr(record, "error_code", None) == "BACKEND_TIMEOUT" for record in caplog.records)
+    assert "Pune" not in caplog.text
+
+
+def test_graph_keeps_successful_empty_search_as_valid_repeat_guard() -> None:
+    from app.agent.graph import build_graph
+    from langchain_core.tools import StructuredTool
+
+    calls = 0
+
+    async def search(city: str):
+        nonlocal calls
+        calls += 1
+        return {"restaurants": [], "total": 0}
+
+    class SearchArgs(BaseModel):
+        city: str
+
+    tool = StructuredTool.from_function(coroutine=search, name="search_restaurants", description="safe", args_schema=SearchArgs)
+
+    class Client:
+        async def langchain_tools(self, _allowed):
+            return [tool]
+
+    class EmptyRepeater:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, _messages):
+            return AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {"city": "Pune"},
+                                                       "id": f"empty-{calls}", "type": "tool_call"}])
+
+    result = asyncio.run(build_graph(EmptyRepeater(), mcp_client=Client(), max_model_iterations=4).ainvoke({
+        "messages": [HumanMessage(content="Find a place in Pune")], "conversation_context": {},
+        "pending_confirmation": None,
+    }))
+    assert calls == 1
+    assert result["stop_reason"] == "repeated_tool_call"
 
 
 def test_graph_enforces_separate_tool_budget_and_stops_on_mcp_timeout() -> None:

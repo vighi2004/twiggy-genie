@@ -134,3 +134,22 @@ def test_provider_rate_limit_is_a_structured_http_error():
             assert "private provider response" not in response.text
 
     asyncio.run(exercise())
+
+
+def test_input_budget_failure_has_specific_http_status_and_code():
+    checkpointer = InMemorySaver()
+    manager = ConversationManager(build_graph(DelayedModel(), checkpointer=checkpointer,
+                                              input_token_budget=1024), checkpointer)
+    app = create_app(FakeBackend(), manager)
+    app.state.backend_api_client = FakeBackend()
+    app.state.conversation_manager = manager
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/conversations", headers={"Authorization": "Bearer alice-token"},
+                                         json={"message": "menu context " * 250})
+            assert response.status_code == 413
+            assert response.json()["error"]["code"] == "LLM_INPUT_BUDGET_EXCEEDED"
+            assert response.json()["metrics"]["estimated_input_tokens"] > 1024
+
+    asyncio.run(exercise())

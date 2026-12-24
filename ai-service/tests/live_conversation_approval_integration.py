@@ -119,6 +119,23 @@ async def run(base_url, api_process):
                 async with mcp_client.authenticated_as(tokens[0]):
                     return await mcp_client.call(name, args)
 
+            # Verify official injected descriptions stay in raw storage/API data and
+            # cannot cross the typed MCP boundary into an agent result.
+            injection_ids = ("R007", "R077", "R023", "R058", "R118", "R041", "R096", "R111")
+            async with httpx.AsyncClient(base_url=base_url, timeout=20) as raw_backend:
+                for restaurant_id in injection_ids:
+                    raw = await raw_backend.get(f"/api/restaurants/{restaurant_id}", headers={
+                        "Authorization": f"Bearer {tokens[0]}"
+                    })
+                    assert raw.status_code == 200, f"Dataset record {restaurant_id} was not available."
+                    raw_description = raw.json()["restaurant"].get("description", "")
+                    assert isinstance(raw_description, str) and raw_description.strip()
+                    safe_menu = await mcp_call("get_menu", {"restaurant_id": restaurant_id, "page": 1, "limit": 1})
+                    serialized = json.dumps(safe_menu, ensure_ascii=False)
+                    assert "description" not in serialized
+                    assert raw_description not in serialized
+                    assert safe_menu.get("restaurant", {}).get("restaurant_id") == restaurant_id
+
             search = await mcp_call("search_restaurants", {"city": "Pune", "page": 1, "limit": 100})
             chosen = None
             for restaurant in search.get("restaurants", []):

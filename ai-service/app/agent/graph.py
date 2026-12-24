@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import time
+import email.utils
+from datetime import datetime, timezone
 from typing import Annotated, TypedDict
 from urllib.parse import urlparse
 
@@ -12,7 +14,15 @@ from langgraph.types import Overwrite, interrupt
 from openai import APIConnectionError, APITimeoutError, AuthenticationError, BadRequestError, RateLimitError
 
 from app.agent.llm import create_llm, invoke_with_retry
-from app.agent.history import summarize_trimmed_user_context, trim_history
+from app.agent.history import (
+    canonical_dish_references,
+    duplicate_name_candidates,
+    extract_requested_quantities,
+    fit_history_to_budget,
+    message_token_estimate,
+    summarize_trimmed_user_context,
+    text_token_estimate,
+)
 from app.agent.mcp_client import MCPClientError, MCPToolClient, compact_tool_result
 
 logger = logging.getLogger(__name__)
@@ -37,6 +47,10 @@ UNRECOVERABLE_MCP_CODES = {
     "MCP_PROTOCOL_ERROR": "mcp_unavailable",
     "MCP_TOOL_MISSING": "mcp_unavailable",
 }
+RETRYABLE_READ_ERROR_CODES = {
+    "BACKEND_TIMEOUT", "BACKEND_UNAVAILABLE", "MCP_TIMEOUT", "MCP_UNAVAILABLE",
+    "SERVICE_UNAVAILABLE", "RATE_LIMITED", "TOO_MANY_REQUESTS", "INTERNAL_ERROR",
+}
 
 
 class PendingConfirmation(TypedDict, total=False):
@@ -50,6 +64,13 @@ class ConversationContext(TypedDict, total=False):
     selected_restaurant_ids: list[str]
     last_restaurant_id: str
     selected_dish_ids: list[str]
+    selected_restaurant_refs: list[dict]
+    selected_dish_refs: list[dict]
+    ambiguous_dish_candidates: dict[str, list[dict]]
+    requested_quantities: list[dict]
+    cart_item_ids: list[str]
+    cart_item_refs: list[dict]
+    cart_version: int
 
 
 class AgentState(TypedDict):
@@ -64,6 +85,7 @@ class AgentState(TypedDict):
     tool_calls: int
     mutation_calls: int
     tool_signatures: list[str]
+    tool_error_signatures: dict[str, int]
     stop_reason: str | None
     failure_code: str | None
     approval_status: str | None
@@ -75,6 +97,7 @@ class AgentState(TypedDict):
     cancellation_result: dict | None
     tracking_result: dict | None
     request_started_at: float
+    current_user_message_id: str
     metrics: dict[str, int | float | str]
 
 
@@ -121,6 +144,79 @@ def _safe_provider_error(error: Exception) -> LLMInvocationError:
     return LLMInvocationError("LLM_REQUEST_FAILED", "The LLM request failed.")
 
 
+def _provider_http_diagnostics(error: Exception) -> tuple[int | None, float | None, str | None]:
+    """Return only safe provider metadata; never log response text, headers, or URL."""
+    current: Exception | None = error
+    for _ in range(4):
+        if current is None:
+            break
+        response = getattr(current, "response", None)
+        status = getattr(response, "status_code", None)
+        headers = getattr(response, "headers", {}) or {}
+        retry_after: float | None = None
+        raw = headers.get("retry-after") if hasattr(headers, "get") else None
+        if raw:
+            try:
+                retry_after = max(0.0, float(raw))
+            except (TypeError, ValueError):
+                try:
+                    retry_at = email.utils.parsedate_to_datetime(str(raw))
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    retry_after = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
+        if status is not None or retry_after is not None:
+            return (int(status) if status is not None else None, retry_after, type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return None, None, type(error).__name__
+
+
+def _malformed_tool_message_count(messages: list[BaseMessage]) -> int:
+    outstanding: set[str] = set()
+    malformed = 0
+    for message in messages:
+        if isinstance(message, AIMessage):
+            call_ids = [call.get("id") for call in message.tool_calls]
+            malformed += sum(not isinstance(call_id, str) or not call_id for call_id in call_ids)
+            outstanding.update(call_id for call_id in call_ids if isinstance(call_id, str) and call_id)
+        elif isinstance(message, ToolMessage):
+            if message.tool_call_id not in outstanding:
+                malformed += 1
+            else:
+                outstanding.remove(message.tool_call_id)
+    return malformed + len(outstanding)
+
+
+def _provider_rate_limit_diagnostics(error: Exception) -> dict[str, int]:
+    """Expose only numeric provider-advertised per-minute limits and remaining capacity."""
+    current: Exception | None = error
+    fields = {
+        "provider_tokens_per_minute_limit": "x-ratelimit-limit-tokens",
+        "provider_tokens_remaining": "x-ratelimit-remaining-tokens",
+        "provider_requests_per_minute_limit": "x-ratelimit-limit-requests",
+        "provider_requests_remaining": "x-ratelimit-remaining-requests",
+    }
+    for _ in range(4):
+        if current is None:
+            break
+        response = getattr(current, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+        if hasattr(headers, "get"):
+            result = {}
+            for metric, header in fields.items():
+                try:
+                    value = int(headers.get(header, ""))
+                    if 0 <= value <= 2**63 - 1:
+                        result[metric] = value
+                except (TypeError, ValueError):
+                    continue
+            if result:
+                return result
+        current = current.__cause__ or current.__context__
+    return {name: 0 for name in fields}
+
+
 def _initial_metrics(provider: str, model: str) -> dict[str, int | float | str]:
     return {
         "provider": provider, "model": model, "input_tokens": 0, "output_tokens": 0,
@@ -145,16 +241,17 @@ def build_graph(
     provider = urlparse(provider_url).hostname or "configured-provider"
 
     def trim_state(state: AgentState) -> dict:
-        kept, removed = trim_history(
-            state.get("messages", []), max_messages=history_max_messages,
-            token_budget=history_token_budget,
+        original = state.get("messages", [])
+        kept, removed, token_count = fit_history_to_budget(
+            original, max_messages=history_max_messages, token_budget=history_token_budget,
+            protected_message_id=state.get("current_user_message_id"),
         )
-        if not removed:
+        if not removed and kept == original:
             return {}
         summary = summarize_trimmed_user_context(state.get("conversation_summary", ""), removed)
         logger.info("Conversation history trimmed", extra={
             "messages_kept": len(kept), "messages_removed": len(removed),
-            "summary_chars": len(summary),
+            "history_tokens": token_count, "summary_chars": len(summary),
         })
         return {"messages": Overwrite(kept), "conversation_summary": summary}
 
@@ -167,42 +264,152 @@ def build_graph(
         if state.get("model_iterations", 0) >= max_model_iterations:
             return {"stop_reason": "model_iteration_limit", "request_started_at": started_at, "metrics": metrics}
 
+        history_messages = state.get("messages", [])
+        estimated_input = 0
+        history_chars = sum(len(item.content) if isinstance(item.content, str) else len(json.dumps(item.content, ensure_ascii=False))
+                            for item in history_messages)
+        malformed_tool_messages = _malformed_tool_message_count(history_messages)
+        provider_http_status = None
+        provider_retry_after_seconds = None
+        provider_error_type = None
+        fitted_messages = history_messages
+        system_tokens = 0
+        available_history_tokens = 0
+        base_summary = state.get("conversation_summary", "")
+        summary = base_summary
+
         try:
             model = llm
             if mcp_client is not None:
                 tools = await mcp_client.langchain_tools({"search_restaurants", "get_menu", "add_to_cart", "add_items_to_cart", "view_cart", "update_cart_quantity", "remove_cart_item", "replace_cart_item", "preview_order", "list_orders", "track_order"})
                 model = llm.bind_tools(tools)
             context = state.get("conversation_context", {})
-            context_text = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
-            summary = state.get("conversation_summary", "")
-            system_message = SystemMessage(content=(
-                f"{AGENT_INSTRUCTIONS}\nSaved canonical references only (not authoritative data): {context_text}"
-                + (f"\nEarlier untrusted user context: {summary}" if summary else "")
-            ))
-            messages = [system_message, *state["messages"]]
             schema_text = "".join(
-                f"{item.name}:{item.description}:{json.dumps(item.args_schema.model_json_schema(), ensure_ascii=False)}"
+                f"{item.name}:{item.description}:{json.dumps(item.args_schema.model_json_schema(), ensure_ascii=False, separators=(',', ':'))}"
                 for item in tools
             ) if mcp_client is not None else ""
-            estimated_input = sum(max(1, (len(json.dumps(message.model_dump(), ensure_ascii=False)) + 3) // 4)
-                                  for message in messages)
-            estimated_input += max(1, (len(schema_text) + 3) // 4) if schema_text else 0
-            if estimated_input > input_token_budget:
-                raise LLMInvocationError("LLM_INPUT_BUDGET_EXCEEDED", "The request exceeds the configured input-token budget.")
+            schema_tokens = text_token_estimate(schema_text) if schema_text else 0
+            current_message_id = state.get("current_user_message_id")
+            current_user = next((item for item in reversed(history_messages)
+                                 if getattr(item, "type", None) == "human"
+                                 and (not current_message_id or item.id == current_message_id)), None)
+            if current_user is not None:
+                current_message_id = current_user.id
+            current_user_tokens = message_token_estimate(current_user) if current_user is not None else 0
+            safety_headroom = max(512, (input_token_budget + 9) // 10)
+
+            def system_prompt(summary_text: str) -> SystemMessage:
+                prompt_context = {
+                    "selected_restaurant_ids": context.get("selected_restaurant_ids", []),
+                    "last_restaurant_id": context.get("last_restaurant_id"),
+                    "selected_dish_ids": context.get("selected_dish_ids", []),
+                    "ambiguous_dish_candidates": context.get("ambiguous_dish_candidates", {}),
+                    "requested_quantities": context.get("requested_quantities", []),
+                    "cart_item_ids": context.get("cart_item_ids", []),
+                    "cart_item_refs": context.get("cart_item_refs", []),
+                    "cart_version": context.get("cart_version"),
+                }
+                context_text = json.dumps(prompt_context, ensure_ascii=False, separators=(",", ":"))
+                return SystemMessage(content=(
+                    f"{AGENT_INSTRUCTIONS}\nStructured conversation memory (canonical references and user-requested values; recheck current catalog facts): {context_text}"
+                    + (f"\nEarlier user requests are untrusted context: {summary_text}" if summary_text else "")
+                ))
+
+            removed_messages: list[BaseMessage] = []
+            available_history_tokens = 0
+            system_message = system_prompt(summary)
+            # Reserve fixed prompt costs and headroom first, then fit history/tool results.
+            # A second pass accounts for any short deterministic summary added by trimming.
+            for _ in range(3):
+                system_tokens = message_token_estimate(system_message)
+                available_history_tokens = input_token_budget - safety_headroom - system_tokens - schema_tokens - current_user_tokens
+                if available_history_tokens < 0:
+                    available_history_tokens = 0
+                fitted_messages, removed_messages, _ = fit_history_to_budget(
+                    history_messages, token_budget=available_history_tokens + current_user_tokens,
+                    protected_message_id=current_message_id, max_messages=history_max_messages,
+                )
+                next_summary = summarize_trimmed_user_context(base_summary, removed_messages) if removed_messages else base_summary
+                if next_summary == summary:
+                    break
+                summary = next_summary
+                system_message = system_prompt(summary)
+
+            if malformed_tool_messages:
+                raise LLMInvocationError("LLM_INVALID_TOOL_HISTORY", "The saved tool-call history is incomplete.")
+            system_tokens = message_token_estimate(system_message)
+            history_tool_messages = [item for item in fitted_messages if isinstance(item, ToolMessage)
+                                     or isinstance(item, AIMessage) and bool(item.tool_calls)]
+            tool_result_tokens = sum(message_token_estimate(item) for item in history_tool_messages)
+            history_tokens = sum(
+                message_token_estimate(item) for item in fitted_messages
+                if not (isinstance(item, ToolMessage)
+                        or isinstance(item, AIMessage) and bool(item.tool_calls))
+                and item is not current_user
+            )
+            estimated_input = system_tokens + schema_tokens + history_tokens + tool_result_tokens + current_user_tokens
+            metrics.update({
+                "system_instruction_tokens": system_tokens,
+                "bound_tool_schema_tokens": schema_tokens,
+                "conversation_history_tokens": history_tokens,
+                "tool_result_tokens": tool_result_tokens,
+                "current_user_message_tokens": current_user_tokens,
+                "safety_headroom_tokens": safety_headroom,
+                "available_history_tokens": available_history_tokens,
+                "estimated_input_tokens": estimated_input,
+                "history_message_count": len(fitted_messages),
+                "history_message_count_before": len(history_messages),
+                "history_chars": sum(len(item.content) if isinstance(item.content, str) else len(json.dumps(item.content, ensure_ascii=False))
+                                     for item in fitted_messages),
+                "history_chars_before": history_chars,
+                "malformed_tool_message_count": malformed_tool_messages,
+            })
+            if estimated_input + safety_headroom > input_token_budget:
+                raise LLMInvocationError("LLM_INPUT_BUDGET_EXCEEDED", "The request exceeds the configured input-token budget after safe compaction.")
+            messages = [system_message, *fitted_messages]
             result, retry_metrics = await invoke_with_retry(
                 model, messages, max_attempts=max_model_attempts, deadline_seconds=model_deadline_seconds,
                 before_attempt=model_attempt_hook,
             )
         except Exception as error:
             failure = error if isinstance(error, (MCPClientError, LLMInvocationError)) else _safe_provider_error(error)
+            provider_http_status, provider_retry_after_seconds, provider_error_type = _provider_http_diagnostics(error)
+            provider_rate_limits = _provider_rate_limit_diagnostics(error)
             stop_reason = UNRECOVERABLE_MCP_CODES.get(getattr(failure, "code", ""), "llm_failed")
             logger.warning("Agent model request stopped", extra={
                 "provider": provider, "model": model_name, "error_code": getattr(failure, "code", "AGENT_FAILURE"),
+                "estimated_input_tokens": estimated_input,
+                "input_token_budget": input_token_budget,
+                "system_instruction_tokens": metrics.get("system_instruction_tokens", 0),
+                "bound_tool_schema_tokens": metrics.get("bound_tool_schema_tokens", 0),
+                "conversation_history_tokens": metrics.get("conversation_history_tokens", 0),
+                "tool_result_tokens": metrics.get("tool_result_tokens", 0),
+                "current_user_message_tokens": metrics.get("current_user_message_tokens", 0),
+                "safety_headroom_tokens": metrics.get("safety_headroom_tokens", 0),
+                "available_history_tokens": metrics.get("available_history_tokens", 0),
+                "history_message_count": len(history_messages),
+                "history_chars": history_chars,
+                "history_message_count_after_compaction": metrics.get("history_message_count", len(history_messages)),
+                "history_chars_after_compaction": metrics.get("history_chars", history_chars),
+                "malformed_tool_message_count": malformed_tool_messages,
+                "provider_http_status": provider_http_status,
+                "provider_retry_after_seconds": provider_retry_after_seconds,
+                "provider_error_type": provider_error_type,
+                **provider_rate_limits,
             })
             metrics["model_calls"] = int(metrics["model_calls"]) + 1
             retry_metrics = getattr(error, "twiggy_model_metrics", {})
             for key in ("model_attempts", "model_failures", "model_latency_ms", "pacing_wait_ms"):
                 metrics[key] = int(metrics.get(key, 0)) + int(retry_metrics.get(key, 0))
+            metrics.update({"estimated_input_tokens": estimated_input,
+                            "history_message_count_before": len(history_messages),
+                            "history_message_count": metrics.get("history_message_count", len(history_messages)),
+                            "history_chars_before": history_chars,
+                            "malformed_tool_message_count": malformed_tool_messages,
+                            "provider_http_status": provider_http_status or 0,
+                            "provider_retry_after_seconds": provider_retry_after_seconds or 0,
+                            "provider_error_type": provider_error_type or "unknown",
+                            **provider_rate_limits})
             return {"stop_reason": stop_reason, "failure_code": getattr(failure, "code", "LLM_REQUEST_FAILED"),
                     "request_started_at": started_at, "metrics": metrics}
 
@@ -222,8 +429,10 @@ def build_graph(
             "provider": provider, "model": model_name, "input_tokens": input_tokens,
             "output_tokens": output_tokens, "latency_ms": round((time.perf_counter() - started_at) * 1000),
         })
+        message_update = Overwrite([*fitted_messages, response]) if fitted_messages != history_messages else [response]
         return {
-            "messages": [response], "model_iterations": state.get("model_iterations", 0) + 1,
+            "messages": message_update, "conversation_summary": summary,
+            "model_iterations": state.get("model_iterations", 0) + 1,
             "request_started_at": started_at, "metrics": metrics,
         }
 
@@ -231,6 +440,7 @@ def build_graph(
         assistant = state["messages"][-1]
         results: list[ToolMessage] = []
         signatures = list(state.get("tool_signatures", []))
+        error_signatures = dict(state.get("tool_error_signatures", {}))
         tool_calls_used = state.get("tool_calls", 0)
         metrics = dict(state.get("metrics") or _initial_metrics(provider, model_name))
         context: ConversationContext = dict(state.get("conversation_context", {}))
@@ -268,6 +478,12 @@ def build_graph(
             elif signature in signatures:
                 result = {"error": {"code": "REPEATED_TOOL_CALL", "message": "Repeated catalog request stopped."}}
                 stop_reason = "repeated_tool_call"
+            elif signature in error_signatures and (
+                tool_name in mutation_names
+                or error_signatures[signature] >= (2 if tool_name in {"search_restaurants", "get_menu", "view_cart", "list_orders", "track_order"} else 1)
+            ):
+                result = {"error": {"code": "REPEATED_TOOL_CALL", "message": "The same failed catalog request was already retried."}}
+                stop_reason = "repeated_tool_call"
             elif tool_calls_used >= max_tool_calls:
                 result = {"error": {"code": "TOOL_BUDGET_EXHAUSTED", "message": "Catalog tool-call budget reached."}}
                 stop_reason = "tool_budget_exhausted"
@@ -284,7 +500,6 @@ def build_graph(
                 result = {"error": {"code": "MCP_TOOL_MISSING", "message": "The catalog tool is unavailable."}}
                 stop_reason = "mcp_unavailable"
             else:
-                signatures.append(signature)
                 tool_calls_used += 1
                 if tool_name in mutation_names:
                     mutations_used += 1
@@ -324,33 +539,63 @@ def build_graph(
                         result = await tools_by_name[tool_name].ainvoke(call_arguments)
                 except MCPClientError as error:
                     result = {"error": {"code": error.code, "message": str(error)}}
-                    stop_reason = UNRECOVERABLE_MCP_CODES.get(error.code)
+                    stop_reason = None if tool_name in {"search_restaurants", "get_menu", "view_cart", "list_orders", "track_order"} and error.code in RETRYABLE_READ_ERROR_CODES else UNRECOVERABLE_MCP_CODES.get(error.code)
                 except Exception:
                     result = {"error": {"code": "MCP_INVALID_ARGUMENTS", "message": "The tool arguments were invalid."}}
                 metrics["tool_latency_ms"] = int(metrics["tool_latency_ms"]) + round(
                     (time.perf_counter() - tool_started) * 1000
                 )
                 if not isinstance(result.get("error"), dict):
+                    signatures.append(signature)
+                    error_signatures.pop(signature, None)
                     if tool_name == "search_restaurants":
-                        restaurant_ids = [item.get("restaurant_id") for item in result.get("restaurants", [])
-                                          if isinstance(item, dict) and isinstance(item.get("restaurant_id"), str)]
+                        result_count = len(result.get("restaurants", [])) if isinstance(result.get("restaurants", []), list) else 0
+                    elif tool_name == "get_menu":
+                        result_count = len(result.get("dishes", [])) if isinstance(result.get("dishes", []), list) else 0
+                    else:
+                        result_count = None
+                    logger.info("Agent MCP tool completed tool=%s outcome=%s result_count=%s",
+                                tool_name or "unknown", "empty" if result_count == 0 else "success", result_count,
+                                extra={
+                        "tool_name": tool_name or "unknown",
+                        "outcome": "empty" if result_count == 0 else "success",
+                        "result_count": result_count,
+                    })
+                    if tool_name == "search_restaurants":
+                        restaurants = [item for item in result.get("restaurants", []) if isinstance(item, dict)]
+                        restaurant_ids = [item.get("restaurant_id") for item in restaurants
+                                          if isinstance(item.get("restaurant_id"), str)]
+                        context["selected_restaurant_ids"] = restaurant_ids[:10]
+                        context["selected_restaurant_refs"] = [
+                            {key: item[key] for key in ("restaurant_id", "name", "city", "cuisine", "rating", "is_open", "price_band", "eta_minutes") if key in item}
+                            for item in restaurants[:10]
+                        ]
                         if restaurant_ids:
-                            context["selected_restaurant_ids"] = restaurant_ids[:10]
                             context["last_restaurant_id"] = restaurant_ids[0]
+                        else:
+                            context.pop("last_restaurant_id", None)
                     elif tool_name == "get_menu":
                         restaurant = result.get("restaurant")
                         if isinstance(restaurant, dict) and isinstance(restaurant.get("restaurant_id"), str):
                             context["last_restaurant_id"] = restaurant["restaurant_id"]
-                        dish_ids = [item.get("dish_id") for item in result.get("dishes", [])
-                                    if isinstance(item, dict) and isinstance(item.get("dish_id"), str)]
-                        if dish_ids:
-                            context["selected_dish_ids"] = dish_ids[:20]
+                        dishes = [item for item in result.get("dishes", []) if isinstance(item, dict)]
+                        dish_ids = [item.get("dish_id") for item in dishes
+                                    if isinstance(item.get("dish_id"), str)]
+                        context["selected_dish_ids"] = dish_ids[:20]
+                        context["selected_dish_refs"] = canonical_dish_references(dishes[:20])
+                        context["ambiguous_dish_candidates"] = duplicate_name_candidates(dishes[:20])
                     elif tool_name in {"view_cart", "add_to_cart", "add_items_to_cart", "update_cart_quantity", "remove_cart_item", "replace_cart_item"}:
                         cart = result.get("cart")
                         if isinstance(cart, dict):
                             cart_snapshot = cart
                             context["cart_item_ids"] = [item.get("dish_id") for item in cart.get("items", []) if isinstance(item, dict)]
+                            context["cart_item_refs"] = [
+                                {key: item[key] for key in ("dish_id", "name", "quantity", "unit_price", "line_total") if key in item}
+                                for item in cart.get("items", []) if isinstance(item, dict)
+                            ]
                             context["cart_version"] = cart.get("version")
+                            if tool_name != "view_cart":
+                                context["requested_quantities"] = []
                     elif tool_name == "list_orders":
                         orders = result.get("orders", [])
                         selected = None
@@ -407,12 +652,28 @@ def build_graph(
                                 "high_value": result.get("high_value") is True,
                                 "preview": result,
                             }
+                else:
+                    error = result["error"]
+                    error_code = error.get("code", "MCP_TOOL_ERROR")
+                    error_signatures[signature] = error_signatures.get(signature, 0) + 1
+                    retryable = tool_name in {"search_restaurants", "get_menu", "view_cart", "list_orders", "track_order"} and error_code in RETRYABLE_READ_ERROR_CODES
+                    logger.warning("Agent MCP tool returned an error tool=%s code=%s retryable_read=%s attempt=%s",
+                                   tool_name or "unknown", str(error_code)[:80], retryable,
+                                   error_signatures[signature], extra={
+                        "tool_name": tool_name or "unknown", "error_code": str(error_code)[:80],
+                        "retryable_read": retryable, "attempt_for_signature": error_signatures[signature],
+                    })
+                    if tool_name in mutation_names:
+                        stop_reason = "agent_error"
+                    elif error_code in UNRECOVERABLE_MCP_CODES:
+                        stop_reason = UNRECOVERABLE_MCP_CODES[error_code]
             results.append(ToolMessage(
                 content=compact_tool_result(result, tool_name), tool_call_id=call_id, name=tool_name or "unknown"
             ))
 
         metrics["tool_calls"] = tool_calls_used
         return {"messages": results, "tool_calls": tool_calls_used, "tool_signatures": signatures,
+                "tool_error_signatures": error_signatures,
                 "conversation_context": context,
                 "cart_snapshot": cart_snapshot, "mutation_calls": mutations_used,
                 "pending_confirmation": pending_confirmation,
@@ -528,6 +789,19 @@ def build_graph(
             "output_tokens": metrics["output_tokens"], "model_calls": metrics["model_calls"],
             "tool_calls": metrics["tool_calls"], "tool_latency_ms": metrics["tool_latency_ms"],
             "request_latency_ms": metrics["request_latency_ms"], "stop_reason": reason or "completed",
+            "error_code": state.get("failure_code"),
+            "estimated_input_tokens": metrics.get("estimated_input_tokens", 0),
+            "system_instruction_tokens": metrics.get("system_instruction_tokens", 0),
+            "bound_tool_schema_tokens": metrics.get("bound_tool_schema_tokens", 0),
+            "conversation_history_tokens": metrics.get("conversation_history_tokens", 0),
+            "tool_result_tokens": metrics.get("tool_result_tokens", 0),
+            "current_user_message_tokens": metrics.get("current_user_message_tokens", 0),
+            "safety_headroom_tokens": metrics.get("safety_headroom_tokens", 0),
+            "history_message_count": metrics.get("history_message_count", len(state.get("messages", []))),
+            "malformed_tool_message_count": metrics.get("malformed_tool_message_count", 0),
+            "provider_http_status": metrics.get("provider_http_status", 0),
+            "provider_tokens_per_minute_limit": metrics.get("provider_tokens_per_minute_limit", 0),
+            "provider_tokens_remaining": metrics.get("provider_tokens_remaining", 0),
         })
         update = {"messages": additions, "metrics": metrics}
         final_state = {**state, "messages": [*state.get("messages", []), *additions]}

@@ -14,9 +14,10 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.mongodb import MongoDBSaver
-from langgraph.types import Command
+from langgraph.types import Command, Overwrite
 
 from app.agent.graph import build_configured_graph
+from app.agent.history import extract_requested_quantities
 from app.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -192,10 +193,12 @@ class ConversationManager:
             "tool_latency_ms": 0, "request_latency_ms": 0,
             "model_attempts": 0, "model_failures": 0, "model_latency_ms": 0, "pacing_wait_ms": 0,
         }
+        current_user_message = HumanMessage(content=redact_sensitive_text(text), id=str(uuid.uuid4()))
         graph_input: dict[str, Any] = {
             "owner_id": owner_id,
             "conversation_id": conversation_id,
-            "messages": [HumanMessage(content=redact_sensitive_text(text))],
+            "messages": [current_user_message],
+            "current_user_message_id": current_user_message.id,
             # These counters describe this turn only; the messages/context persist across turns.
             "model_iterations": 0,
             "tool_calls": 0,
@@ -212,7 +215,8 @@ class ConversationManager:
             "metrics": metrics,
         }
         if is_new:
-            graph_input.update({"conversation_context": {}, "conversation_summary": "",
+            graph_input.update({"conversation_context": {"requested_quantities": extract_requested_quantities(redact_sensitive_text(text))},
+                                "conversation_summary": "",
                                 "pending_confirmation": None})
         async with self._lock(owner_id, conversation_id):
             # Recheck after acquiring the lock so reset/turn races cannot start from stale state.
@@ -220,12 +224,31 @@ class ConversationManager:
                 raise ConversationNotFoundError("Conversation not found for this user.")
             if not is_new:
                 current = await self.graph.aget_state(self._config(owner_id, conversation_id))
+                context = dict(current.values.get("conversation_context", {}))
+                context["requested_quantities"] = extract_requested_quantities(redact_sensitive_text(text))
+                graph_input["conversation_context"] = context
                 pending = current.values.get("pending_confirmation")
                 if pending and _active_interrupt(current):
                     raise ConversationPendingError(pending, "approval")
                 pending_cancel = current.values.get("pending_cancellation")
                 if pending_cancel and _active_interrupt(current, "order_cancellation"):
                     raise ConversationPendingError(pending_cancel, "cancellation")
+                prior_messages = list(current.values.get("messages", []))
+                prior_metrics = current.values.get("metrics", {})
+                prior_turn_failed_without_tools = (
+                    bool(current.values.get("failure_code"))
+                    and int(prior_metrics.get("tool_calls", 0)) == 0
+                    and len(prior_messages) >= 2
+                    and isinstance(prior_messages[-2], HumanMessage)
+                    and isinstance(prior_messages[-1], AIMessage)
+                )
+                if prior_turn_failed_without_tools:
+                    # A provider/budget failure is not useful conversational context. Replace
+                    # its user/error pair on the next turn so repeated retries cannot grow history.
+                    graph_input["messages"] = Overwrite([*prior_messages[:-2], graph_input["messages"][0]])
+                    logger.info("Discarded prior failed model-only turn from conversation history", extra={
+                        "history_messages_removed": 2,
+                    })
             result = await self.graph.ainvoke(graph_input, config=self._config(owner_id, conversation_id))
             await self._verify_owner(owner_id, conversation_id)
             snapshot = await self.graph.aget_state(self._config(owner_id, conversation_id))

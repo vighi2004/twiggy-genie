@@ -93,7 +93,14 @@ async def _turn(principal: AuthenticatedPrincipal, manager: ConversationManager,
                 "pending_cancellation": result.pending_cancellation,
                 "cancellation": result.cancellation_result, "order_choices": result.order_choices}
     if result.error_code:
-        return JSONResponse(status_code=429 if result.error_code == "LLM_RATE_LIMITED" else 502,
+        error_status = {
+            "LLM_RATE_LIMITED": 429,
+            "LLM_INPUT_BUDGET_EXCEEDED": 413,
+            "LLM_TIMEOUT": 504,
+            "LLM_RETRY_DEADLINE_EXCEEDED": 503,
+            "LLM_UNAVAILABLE": 503,
+        }.get(result.error_code, 502)
+        return JSONResponse(status_code=error_status,
                             content={**response, "error": {"code": result.error_code,
                                                               "message": result.response}})
     return JSONResponse(status_code=200, content=response)

@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from app.agent.conversations import ConversationManager, ConversationNotFoundError, redact_sensitive_text
 from app.agent.graph import _explicit_cancel_request, build_graph
-from app.agent.history import summarize_trimmed_user_context, trim_history
+from app.agent.history import message_token_estimate, summarize_trimmed_user_context, text_token_estimate, trim_history
 
 
 def _conversation_tools():
@@ -176,10 +176,188 @@ def test_configured_history_limit_trims_checkpoint_but_keeps_summary_and_state()
         values = checkpoint.checkpoint["channel_values"]
         assert values["owner_id"] == "owner-limit"
         assert values["conversation_id"] == first.conversation_id
-        assert values["conversation_context"] == {}
+        assert values["conversation_context"] == {"requested_quantities": []}
         assert values["pending_confirmation"] is None
         assert values["model_iterations"] == 1
         assert values["metrics"]["model_calls"] == 1
+
+    asyncio.run(run())
+
+
+def test_repeated_model_only_failures_replace_the_previous_failed_exchange() -> None:
+    class FirstSuccessThenFailure:
+        calls = 0
+
+        async def ainvoke(self, _messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="Earlier conversation context remains.")
+            raise TimeoutError("mock timeout")
+
+    async def run():
+        checkpointer = InMemorySaver()
+        manager = ConversationManager(build_graph(FirstSuccessThenFailure(), checkpointer=checkpointer), checkpointer)
+        first = await manager.turn(authenticated_owner_id="owner-failure", text="Keep this successful turn")
+        await manager.turn(authenticated_owner_id="owner-failure", conversation_id=first.conversation_id,
+                           text="126 wala, 2 quantity")
+        await manager.turn(authenticated_owner_id="owner-failure", conversation_id=first.conversation_id,
+                           text="126 wala, 2 quantity")
+        state = await manager.graph.aget_state(manager._config("owner-failure", first.conversation_id))
+        messages = state.values["messages"]
+        assert [message.type for message in messages] == ["human", "ai", "human", "ai"]
+        assert messages[0].content == "Keep this successful turn"
+        assert messages[2].content == "126 wala, 2 quantity"
+        assert sum(isinstance(message, HumanMessage) and message.content == "126 wala, 2 quantity"
+                   for message in messages) == 1
+        assert state.values["failure_code"] == "LLM_TIMEOUT"
+
+    asyncio.run(run())
+
+
+def test_dessert_clarification_flow_fits_dynamic_context_and_updates_cart() -> None:
+    class SearchArgs(BaseModel):
+        city: str
+
+    class MenuArgs(BaseModel):
+        restaurant_id: str
+
+    class CartItem(BaseModel):
+        dish_id: str
+        quantity: int
+
+    class AddItemsArgs(BaseModel):
+        items: list[CartItem]
+        version: int
+
+    menu_items = [{
+        "dish_id": "D125", "restaurant_id": "R001", "name": "Gulab Jamun", "price": 60,
+        "dietary_type": "veg", "jain_friendly": False, "allergens": ["dairy"],
+        "spice_level": "mild", "eta_minutes": 25, "prep_minutes": 15, "rating": 4.4,
+    }, {
+        "dish_id": "D126", "restaurant_id": "R001", "name": "Gulab Jamun", "price": 65,
+        "dietary_type": "veg", "jain_friendly": False, "allergens": ["dairy"],
+        "spice_level": "mild", "eta_minutes": 25, "prep_minutes": 16, "rating": 4.5,
+    }]
+    menu_items.extend({
+        "dish_id": f"D{index:03d}", "restaurant_id": "R001", "name": f"Dessert special {index} with saffron and pistachio",
+        "price": 90 + index, "dietary_type": "veg", "jain_friendly": False,
+        "allergens": ["dairy", "tree_nut"], "spice_level": "mild", "eta_minutes": 28,
+        "prep_minutes": 18, "rating": 4.2,
+    } for index in range(127, 145))
+
+    async def search_restaurants(city: str):
+        return {"restaurants": [{"restaurant_id": "R001", "name": "Sweet House", "city": city,
+                                 "cuisine": ["Indian desserts"], "rating": 4.5, "is_open": True,
+                                 "price_band": 1, "eta_minutes": 25}]}
+
+    async def get_menu(restaurant_id: str):
+        return {"restaurant": {"restaurant_id": restaurant_id, "name": "Sweet House", "city": "Pune",
+                                "cuisine": ["Indian desserts"], "rating": 4.5, "is_open": True, "price_band": 1},
+                "dishes": menu_items}
+
+    async def add_items_to_cart(items: list[CartItem], version: int):
+        lines = [{"dish_id": item.dish_id, "name": "Gulab Jamun", "quantity": item.quantity,
+                  "unit_price": 65, "line_total": 65 * item.quantity} for item in items]
+        return {"cart": {"restaurant": {"restaurant_id": "R001", "name": "Sweet House"},
+                          "items": lines, "total": sum(item["line_total"] for item in lines),
+                          "version": version + 1, "eta_minutes": 25}}
+
+    tools = [
+        StructuredTool.from_function(coroutine=search_restaurants, name="search_restaurants", description="Search restaurants.", args_schema=SearchArgs),
+        StructuredTool.from_function(coroutine=get_menu, name="get_menu", description="Read current restaurant menu.", args_schema=MenuArgs),
+        StructuredTool.from_function(coroutine=add_items_to_cart, name="add_items_to_cart", description="Add canonical dish IDs and quantities.", args_schema=AddItemsArgs),
+    ]
+
+    class FakeMcpClient:
+        async def langchain_tools(self, _allowlist):
+            return tools
+
+    class ScriptedModel:
+        def __init__(self):
+            self.bound_tools = []
+            self.prompts = []
+            self.system_prompts = []
+
+        def bind_tools(self, selected):
+            self.bound_tools = selected
+            return self
+
+        async def ainvoke(self, messages):
+            self.prompts.append(messages)
+            self.system_prompts.append(messages[0].content)
+            latest_user = next(item.content for item in reversed(messages) if isinstance(item, HumanMessage))
+            if latest_user == "Find veg dessert options":
+                if not any(isinstance(item, ToolMessage) and item.name == "search_restaurants" for item in messages):
+                    return AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {"city": "Pune"},
+                                                               "id": f"search-{len(self.prompts)}", "type": "tool_call"}])
+                if not any(isinstance(item, ToolMessage) and item.name == "get_menu" for item in messages):
+                    return AIMessage(content="", tool_calls=[{"name": "get_menu", "args": {"restaurant_id": "R001"},
+                                                               "id": f"menu-{len(self.prompts)}", "type": "tool_call"}])
+                return AIMessage(content="I found two Gulab Jamun options: D125 and D126. Which one do you mean?")
+            system = messages[0].content
+            if not any(isinstance(item, ToolMessage) and item.name == "add_items_to_cart" for item in messages):
+                return AIMessage(content="", tool_calls=[{"name": "add_items_to_cart", "args": {
+                    "items": [{"dish_id": "D126", "quantity": 2}], "version": 0,
+                }, "id": f"cart-{len(self.prompts)}", "type": "tool_call"}])
+            return AIMessage(content="Added two Gulab Jamun (D126) to your cart.")
+
+    async def run():
+        model = ScriptedModel()
+        checkpointer = InMemorySaver()
+        budget = 3500
+        manager = ConversationManager(build_graph(
+            model, mcp_client=FakeMcpClient(), input_token_budget=budget,
+            history_token_budget=6000, history_max_messages=40,
+            checkpointer=checkpointer,
+        ), checkpointer, history_token_budget=6000, history_max_messages=40)
+        first = await manager.turn(authenticated_owner_id="dessert-owner", text="Find veg dessert options")
+        assert "Which one do you mean?" in first.response
+        second = await manager.turn(authenticated_owner_id="dessert-owner", conversation_id=first.conversation_id,
+                                    text="126 wala, 2 quantity")
+        assert "Added two" in second.response, second.metrics
+        assert '"dish_reference":"126 wala","quantity":2' in model.system_prompts[-2]
+        assert '"dish_id":"D126"' in model.system_prompts[-2]
+        assert second.metrics["system_instruction_tokens"] > 0
+        assert second.metrics["bound_tool_schema_tokens"] > 0
+        assert second.metrics["conversation_history_tokens"] > 0
+        assert second.metrics["tool_result_tokens"] > 0
+        assert second.metrics["current_user_message_tokens"] > 0
+        assert second.metrics["estimated_input_tokens"] == sum(second.metrics[key] for key in (
+            "system_instruction_tokens", "bound_tool_schema_tokens", "conversation_history_tokens",
+            "tool_result_tokens", "current_user_message_tokens",
+        ))
+        assert second.metrics["estimated_input_tokens"] + second.metrics["safety_headroom_tokens"] <= budget
+        assert second.cart_snapshot["items"] == [{"dish_id": "D126", "name": "Gulab Jamun", "quantity": 2,
+                                                 "unit_price": 65, "line_total": 130}]
+        context = (await manager.graph.aget_state(manager._config("dessert-owner", first.conversation_id))).values["conversation_context"]
+        selected = next(item for item in context["selected_dish_refs"] if item["dish_id"] == "D126")
+        assert selected["price"] == 65 and selected["dietary_type"] == "veg"
+        assert selected["allergens"] == ["dairy"]
+        assert context["ambiguous_dish_candidates"]["gulab jamun"][1]["dish_id"] == "D126"
+        assert context["selected_restaurant_refs"][0]["restaurant_id"] == "R001"
+        assert context["requested_quantities"] == []
+        assert context["cart_item_refs"][0]["quantity"] == 2
+        for prompt in model.prompts:
+            expected_tool_ids = {call["id"] for item in prompt if isinstance(item, AIMessage)
+                                 for call in item.tool_calls}
+            received_tool_ids = {item.tool_call_id for item in prompt if isinstance(item, ToolMessage)}
+            assert expected_tool_ids == received_tool_ids
+            schema_text = "".join(
+                f"{tool.name}:{tool.description}:{json.dumps(tool.args_schema.model_json_schema(), ensure_ascii=False, separators=(',', ':'))}"
+                for tool in model.bound_tools
+            )
+            system_tokens = message_token_estimate(prompt[0])
+            schema_tokens = text_token_estimate(schema_text)
+            message_tokens = sum(message_token_estimate(item) for item in prompt[1:])
+            assert system_tokens + schema_tokens + message_tokens + max(512, (budget + 9) // 10) <= budget
+        checkpoint = await manager.checkpointer.aget_tuple(manager._config("dessert-owner", first.conversation_id))
+        menu_results = [item for item in checkpoint.checkpoint["channel_values"]["messages"]
+                        if isinstance(item, ToolMessage) and item.name == "get_menu"]
+        assert all("prep_minutes" not in item.content for item in menu_results)
+        compact_menu = json.loads(menu_results[-1].content)
+        compact_candidate = next(item for item in compact_menu["dishes"] if item["dish_id"] == "D126")
+        assert compact_candidate["name"] == "Gulab Jamun" and compact_candidate["price"] == 65
+        assert compact_candidate["dietary_type"] == "veg" and compact_candidate["allergens"] == ["dairy"]
 
     asyncio.run(run())
 

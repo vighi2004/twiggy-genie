@@ -1,0 +1,3 @@
+export function Input({ label, id, hint, error, className = '', ...props }) {
+  return <div className="grid gap-1.5"><label htmlFor={id} className="text-sm font-semibold text-[var(--green)]">{label}</label><input id={id} aria-invalid={Boolean(error)} aria-describedby={hint || error ? `${id}-help` : undefined} className={`min-h-12 w-full rounded-xl border bg-[var(--paper)] px-4 text-sm text-[var(--green)] placeholder:text-[#9ca89f] transition focus:border-[var(--green)] focus:outline-none focus:ring-2 focus:ring-[var(--green)]/10 ${error ? 'border-red-400' : 'border-[var(--line)]'} ${className}`} {...props} />{(hint || error) && <p id={`${id}-help`} className={`text-xs ${error ? 'text-red-700' : 'text-[var(--ink-muted)]'}`}>{error || hint}</p>}</div>;
+}

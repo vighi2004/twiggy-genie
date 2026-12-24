@@ -5,6 +5,7 @@ import { cancelOrder, getOrderDetail, getOrderHistory, trackOrder } from '../ser
 
 const router = Router();
 router.use(authenticate);
+const terminalStatuses = new Set(['DELIVERED', 'CANCELLED']);
 router.post('/preview', async (request, response, next) => {
   try {
     if (!request.body || Object.keys(request.body).length) {
@@ -34,6 +35,34 @@ router.get('/', async (request, response, next) => {
 });
 router.get('/:orderId/track', async (request, response, next) => {
   try { return response.json({ tracking: await trackOrder(request.user, request.params.orderId) }); } catch (error) { return next(error); }
+});
+router.get('/:orderId/events', async (request, response, next) => {
+  try {
+    // Each snapshot is produced by the same persisted lifecycle service as REST tracking.
+    const initial = await trackOrder(request.user, request.params.orderId);
+    response.status(200);
+    response.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    response.flushHeaders?.();
+    response.write(`data: ${JSON.stringify({ order: initial })}\n\n`);
+    if (terminalStatuses.has(initial.status)) return response.end();
+    let closed = false;
+    let checking = false;
+    const close = () => { closed = true; clearInterval(timer); };
+    response.on('close', close);
+    const timer = setInterval(async () => {
+      if (closed || checking) return;
+      checking = true;
+      try {
+        const order = await trackOrder(request.user, request.params.orderId);
+        if (!response.writableEnded) response.write(`data: ${JSON.stringify({ order })}\n\n`);
+        if (terminalStatuses.has(order.status)) { close(); response.end(); }
+      } catch {
+        close(); if (!response.writableEnded) response.end();
+      } finally { checking = false; }
+    }, 2000);
+    const lifetime = setTimeout(() => { close(); if (!response.writableEnded) response.end(); }, 15 * 60 * 1000);
+    response.on('close', () => clearTimeout(lifetime));
+  } catch (error) { return next(error); }
 });
 router.get('/:orderId', async (request, response, next) => {
   try { return response.json({ order: await getOrderDetail(request.user, request.params.orderId) }); } catch (error) { return next(error); }
