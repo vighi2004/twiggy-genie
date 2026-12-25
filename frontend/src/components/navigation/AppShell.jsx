@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Bot, CircleUserRound, Home, Leaf, LogIn, LogOut, Menu, ShoppingBag, ShoppingBasket, Store, X } from 'lucide-react';
+import { Bot, CircleUserRound, Home, Leaf, LogIn, LogOut, Menu, ShoppingBag, ShoppingBasket, Store, UsersRound, X } from 'lucide-react';
 import { Button } from '../ui/Button.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { commerceApi } from '../../services/commerceApi.js';
@@ -12,6 +12,7 @@ const links = [
   { to: '/genie', label: 'Genie AI', icon: Bot },
   { to: '/cart', label: 'Cart', icon: ShoppingBasket },
   { to: '/orders', label: 'Orders', icon: ShoppingBag },
+  { to: '/groups', label: 'My Groups', icon: UsersRound },
   { to: '/profile', label: 'Profile', icon: CircleUserRound },
 ];
 
@@ -40,7 +41,7 @@ export default function AppShell({ children }) {
       </header>
       <main id="main-content" className="mx-auto max-w-[1240px] px-5 pb-20 pt-7 sm:px-8 sm:pt-10 md:pb-12">{children}</main>
       <footer className="mx-auto flex max-w-[1240px] flex-col gap-2 border-t border-[var(--line)] px-5 py-6 text-xs text-[var(--ink-muted)] sm:flex-row sm:items-center sm:justify-between sm:px-8"><span>Thoughtful choices, one good meal at a time.</span><span>Made with care · India</span></footer>
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t border-[var(--line)] bg-[var(--paper)]/95 px-1 pb-[env(safe-area-inset-bottom)] pt-1 backdrop-blur md:hidden" aria-label="Quick navigation">{links.map(({ to, label, icon: Icon, end }) => <NavLink key={to} to={to} end={end} aria-label={label === 'Cart' && cartCount > 0 ? `Cart, ${cartCount} items` : label} className={({ isActive }) => `flex min-h-14 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition focus-visible:z-10 focus-visible:outline focus-visible:outline-3 focus-visible:outline-offset-1 focus-visible:outline-[var(--orange)] ${isActive ? 'bg-[var(--green)] text-white hover:bg-[var(--green)] hover:text-white' : 'bg-transparent text-[var(--green)] hover:bg-[var(--green-soft)] hover:text-[var(--green)]'}`}>{label === 'Cart' ? withCartBadge(Icon, true) : <Icon size={19} strokeWidth={2.1} />}<span>{label}</span></NavLink>)}</nav>
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-7 border-t border-[var(--line)] bg-[var(--paper)]/95 px-1 pb-[env(safe-area-inset-bottom)] pt-1 backdrop-blur md:hidden" aria-label="Quick navigation">{links.map(({ to, label, icon: Icon, end }) => <NavLink key={to} to={to} end={end} aria-label={label === 'Cart' && cartCount > 0 ? `Cart, ${cartCount} items` : label} className={({ isActive }) => `flex min-h-14 flex-col items-center justify-center gap-1 rounded-lg text-[9px] font-semibold transition focus-visible:z-10 focus-visible:outline focus-visible:outline-3 focus-visible:outline-offset-1 focus-visible:outline-[var(--orange)] ${isActive ? 'bg-[var(--green)] text-white hover:bg-[var(--green)] hover:text-white' : 'bg-transparent text-[var(--green)] hover:bg-[var(--green-soft)] hover:text-[var(--green)]'}`}>{label === 'Cart' ? withCartBadge(Icon, true) : <Icon size={18} strokeWidth={2.1} />}<span>{label}</span></NavLink>)}</nav>
     </div>
   );
 }

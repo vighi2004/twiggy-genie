@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Clock3, MapPin, Minus, Plus, ShieldCheck, ShoppingBasket, Star, Vegan } from 'lucide-react';
+import { ArrowLeft, Clock3, MapPin, Minus, Plus, ShieldCheck, ShoppingBasket, Star, UsersRound, Vegan } from 'lucide-react';
 import { Button } from '../components/ui/Button.jsx';
 import { Card } from '../components/ui/Card.jsx';
 import { EmptyState } from '../components/ui/EmptyState.jsx';
@@ -20,6 +20,7 @@ export default function RestaurantMenuPage() {
   const { restaurantId } = useParams();
   const { token, user } = useAuth();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const [draft, setDraft] = useState(defaultFilters);
   const [filters, setFilters] = useState(defaultFilters);
   const menuQuery = useQuery({
@@ -38,6 +39,14 @@ export default function RestaurantMenuPage() {
     },
     onError: (error) => {
       if (error.code === 'CART_VERSION_CONFLICT') queryClient.invalidateQueries({ queryKey: ['cart', userId] });
+    },
+  });
+  const groupMutation = useMutation({
+    mutationFn: () => commerceApi.groups.create(token, restaurantId),
+    retry: false,
+    onSuccess: (result) => {
+      const inviteUrl = `${window.location.origin}/groups/join/${encodeURIComponent(result.invite_code)}`;
+      navigate(`/groups/${encodeURIComponent(result.group_id)}`, { state: { inviteUrl } });
     },
   });
   const restaurant = menuQuery.data?.restaurant;
@@ -71,7 +80,8 @@ export default function RestaurantMenuPage() {
       <div className="flex items-end gap-2 sm:col-span-2 lg:col-span-4"><Button type="submit">Filter menu</Button><Button type="button" variant="ghost" onClick={clear}>Clear</Button></div>
     </form></Card>
 
-    <div className="mb-4 flex items-end justify-between gap-3"><div><h2 className="text-2xl font-extrabold text-[var(--green)]">Menu</h2><p className="mt-1 text-sm text-[var(--ink-muted)]">{dishes.length} available match{dishes.length === 1 ? '' : 'es'}</p></div>{!restaurant.is_open && <span className="rounded-full bg-[#fff0e9] px-3 py-2 text-xs font-bold text-[#9a4931]">Browsing only · restaurant is closed</span>}</div>
+    <div className="mb-4 flex flex-wrap items-end justify-between gap-3"><div><h2 className="text-2xl font-extrabold text-[var(--green)]">Menu</h2><p className="mt-1 text-sm text-[var(--ink-muted)]">{dishes.length} available match{dishes.length === 1 ? '' : 'es'}</p></div><div className="flex flex-wrap items-center gap-2">{restaurant.is_open && <Button type="button" variant="secondary" size="sm" disabled={groupMutation.isPending} onClick={() => groupMutation.mutate()}><UsersRound size={15}/>{groupMutation.isPending ? 'Starting group…' : 'Start group order'}</Button>}{!restaurant.is_open && <span className="rounded-full bg-[#fff0e9] px-3 py-2 text-xs font-bold text-[#9a4931]">Browsing only · restaurant is closed</span>}</div></div>
+    {groupMutation.isError && <div className="mb-4 rounded-xl border border-[#e7b5a4] bg-[#fff0e9] p-3 text-sm text-[#773c2b]" role="alert">Could not start group order. {groupMutation.error.message}</div>}
     {addMutation.isError && <div role="alert" className="mb-4 rounded-2xl border border-[#e7b5a4] bg-[#fff0e9] px-4 py-3 text-sm text-[#773c2b]"><strong>{addMutation.error.code === 'CART_VERSION_CONFLICT' ? 'Your cart changed.' : 'Could not add this dish.'}</strong> {addMutation.error.code === 'CART_VERSION_CONFLICT' ? 'The current cart was refreshed. Please press Add to cart again if you still want this dish.' : addMutation.error.message} <button type="button" className="ml-2 font-bold underline" onClick={() => addMutation.reset()}>Dismiss</button></div>}
     {cartQuery.isError && <div role="alert" className="mb-4 rounded-2xl border border-[#e7b5a4] bg-[#fff0e9] px-4 py-3 text-sm text-[#773c2b]">Your current cart could not be checked, so adding dishes is temporarily disabled. {cartQuery.error.message}</div>}
     {dishes.length ? <div className="grid gap-3 sm:grid-cols-2">{dishes.map((dish) => <DishCard key={dish.id} dish={dish} restaurantOpen={restaurant.is_open} cartReady={!cartQuery.isLoading && !cartQuery.isError} busy={addMutation.isPending} adding={addMutation.isPending && addMutation.variables?.dishId === dish.id} onAdd={(quantity) => addMutation.mutate({ dishId: dish.id, quantity })} />)}</div> : <Card className="p-6"><EmptyState title="No dishes match" detail="Try another search or relax a menu filter. Dishes excluded by your saved restrictions remain hidden." /><div className="mt-4 text-center"><Button type="button" variant="secondary" onClick={clear}>Clear menu filters</Button></div></Card>}

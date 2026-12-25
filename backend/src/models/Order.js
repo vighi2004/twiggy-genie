@@ -22,6 +22,7 @@ const scheduleSchema = new mongoose.Schema({
 
 const orderSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true, immutable: true },
+  groupOrderId: { type: mongoose.Schema.Types.ObjectId, ref: 'GroupOrder', default: null, index: true, immutable: true },
   confirmationId: { type: String, required: true, unique: true, index: true, immutable: true },
   restaurantId: { type: String, required: true, match: /^R\d{3}$/, immutable: true }, restaurantName: { type: String, required: true, immutable: true },
   items: { type: [itemSchema], required: true, immutable: true, validate: (items) => items.length > 0 },

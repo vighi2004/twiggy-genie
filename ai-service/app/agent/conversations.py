@@ -4,8 +4,10 @@ import re
 import time
 import uuid
 import asyncio
+import inspect
+import secrets
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -140,6 +142,7 @@ class ConversationManager:
     def __init__(
         self, graph: Any, checkpointer: BaseCheckpointSaver, *, history_max_messages: int = 40,
         history_token_budget: int = 3000, provider_url: str = "", model_name: str = "",
+        retention_hours: int = 24,
     ):
         self.graph = graph
         self.checkpointer = checkpointer
@@ -147,7 +150,10 @@ class ConversationManager:
         self.history_token_budget = history_token_budget
         self.provider = urlparse(provider_url).hostname or "configured-provider"
         self.model_name = model_name
+        self.retention_hours = retention_hours
         self._locks: dict[str, asyncio.Lock] = {}
+        self._activity_memory: dict[str, dict[str, Any]] = {}
+        self._activity_collection_ready = False
 
     def _lock(self, owner_id: str, conversation_id: str) -> asyncio.Lock:
         key = owner_scoped_thread_id(owner_id, conversation_id)
@@ -155,6 +161,182 @@ class ConversationManager:
 
     def _config(self, owner_id: str, conversation_id: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": owner_scoped_thread_id(owner_id, conversation_id)}}
+
+    def _activity_collection(self):
+        database = getattr(self.checkpointer, "db", None)
+        if database is None:
+            return None
+        collection = database["conversation_activity"]
+        if not self._activity_collection_ready:
+            collection.create_index("thread_id", unique=True)
+            collection.create_index([("last_activity_at", 1), ("active_count", 1), ("approval_pending", 1)])
+            self._activity_collection_ready = True
+        return collection
+
+    async def _activity_begin(self, owner_id: str, conversation_id: str) -> str:
+        thread_id = owner_scoped_thread_id(owner_id, conversation_id)
+        collection = self._activity_collection()
+        now = datetime.now(timezone.utc)
+        if collection is None:
+            record = self._activity_memory.setdefault(thread_id, {
+                "thread_id": thread_id, "owner_id": owner_id, "last_activity_at": now,
+                "active_count": 0, "approval_pending": False,
+            })
+            if record.get("cleanup_token"):
+                raise ConversationNotFoundError("Conversation not found for this user.")
+            record["last_activity_at"] = now
+            record["active_count"] += 1
+            return thread_id
+        from pymongo import ReturnDocument
+        from pymongo.errors import DuplicateKeyError
+        try:
+            record = collection.find_one_and_update(
+                {"thread_id": thread_id, "cleanup_token": {"$exists": False}},
+                {"$set": {"owner_id": owner_id, "conversation_id": conversation_id,
+                          "last_activity_at": now},
+                 "$setOnInsert": {"approval_pending": False}, "$inc": {"active_count": 1}},
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError as error:
+            raise ConversationNotFoundError("Conversation not found for this user.") from error
+        if not record:
+            raise ConversationNotFoundError("Conversation not found for this user.")
+        return thread_id
+
+    async def _activity_end(self, thread_id: str, approval_pending: bool | None = None) -> None:
+        now = datetime.now(timezone.utc)
+        fields = {"last_activity_at": now}
+        if approval_pending is not None:
+            fields["approval_pending"] = approval_pending
+        collection = self._activity_collection()
+        if collection is None:
+            record = self._activity_memory.get(thread_id)
+            if record:
+                record["active_count"] = max(0, record["active_count"] - 1)
+                record.update(fields)
+            return
+        collection.update_one({"thread_id": thread_id, "active_count": {"$gt": 0}},
+                              {"$set": fields, "$inc": {"active_count": -1}})
+
+    async def register_existing_threads(self) -> int:
+        """Backfill owner-scoped retention metadata for checkpoints written before this registry existed."""
+        collection = self._activity_collection()
+        checkpoint_collection = getattr(self.checkpointer, "checkpoint_collection", None)
+        if collection is None or checkpoint_collection is None:
+            return 0
+        registered = 0
+        for thread_id in checkpoint_collection.distinct("thread_id"):
+            if collection.find_one({"thread_id": thread_id}, {"_id": 1}):
+                continue
+            config = {"configurable": {"thread_id": thread_id}}
+            checkpoint = await self.checkpointer.aget_tuple(config)
+            if checkpoint is None:
+                continue
+            values = checkpoint.checkpoint.get("channel_values", {})
+            owner_id = values.get("owner_id")
+            conversation_id = values.get("conversation_id")
+            if (not isinstance(owner_id, str) or not isinstance(conversation_id, str)
+                    or owner_scoped_thread_id(owner_id, conversation_id) != thread_id):
+                continue
+            created_at = getattr(checkpoint, "created_at", None)
+            try:
+                last_activity = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                if last_activity.tzinfo is None:
+                    last_activity = last_activity.replace(tzinfo=timezone.utc)
+            except (AttributeError, TypeError, ValueError):
+                # If the installed saver did not persist a timestamp, start a full retention window now.
+                last_activity = datetime.now(timezone.utc)
+            state = await self.graph.aget_state(config)
+            protected = bool(_active_interrupt(state) or _active_interrupt(state, "order_cancellation"))
+            result = collection.update_one(
+                {"thread_id": thread_id},
+                {"$setOnInsert": {"owner_id": owner_id, "conversation_id": conversation_id,
+                                   "last_activity_at": last_activity, "active_count": 0,
+                                   "approval_pending": protected}},
+                upsert=True,
+            )
+            if result.upserted_id is not None:
+                registered += 1
+        return registered
+
+    async def expire_inactive(self, now: datetime | None = None) -> int:
+        """Delete expired owner-scoped LangGraph threads, preserving active and interrupted workflows."""
+        current = now or datetime.now(timezone.utc)
+        cutoff = current - timedelta(hours=self.retention_hours)
+        collection = self._activity_collection()
+        if collection is None:
+            records = list(self._activity_memory.values())
+        else:
+            records = list(collection.find({"last_activity_at": {"$lte": cutoff}, "active_count": 0,
+                                            "approval_pending": {"$ne": True},
+                                            "cleanup_token": {"$exists": False}}))
+        deleted = 0
+        for record in records:
+            thread_id = record["thread_id"]
+            owner_id = record["owner_id"]
+            conversation_id = record["conversation_id"]
+            lock = self._locks.get(thread_id)
+            if lock and lock.locked():
+                continue
+            cleanup_token = secrets.token_urlsafe(18)
+            if collection is None:
+                current_record = self._activity_memory.get(thread_id)
+                if (not current_record or current_record["active_count"] > 0 or current_record.get("approval_pending")
+                        or current_record["last_activity_at"] > cutoff):
+                    continue
+                current_record["cleanup_token"] = cleanup_token
+            else:
+                claim = collection.find_one_and_update(
+                    {"_id": record["_id"], "last_activity_at": {"$lte": cutoff}, "active_count": 0,
+                     "approval_pending": {"$ne": True}, "cleanup_token": {"$exists": False}},
+                    {"$set": {"cleanup_token": cleanup_token}},
+                )
+                if not claim:
+                    continue
+            try:
+                has_approval = False
+                snapshot = await self.checkpointer.aget_tuple(self._config(owner_id, conversation_id))
+                if snapshot is None:
+                    removed = True
+                else:
+                    if snapshot.checkpoint.get("channel_values", {}).get("owner_id") != owner_id:
+                        removed = False
+                    else:
+                        state = await self.graph.aget_state(self._config(owner_id, conversation_id))
+                        has_approval = bool(_active_interrupt(state) or _active_interrupt(state, "order_cancellation"))
+                        if has_approval:
+                            removed = False
+                            if collection is None:
+                                self._activity_memory[thread_id]["approval_pending"] = True
+                            else:
+                                collection.update_one({"_id": record["_id"], "cleanup_token": cleanup_token},
+                                                      {"$set": {"approval_pending": True,
+                                                                "last_activity_at": current},
+                                                       "$unset": {"cleanup_token": ""}})
+                        else:
+                            await self.checkpointer.adelete_thread(thread_id)
+                            removed = True
+                if removed:
+                    if collection is None:
+                        self._activity_memory.pop(thread_id, None)
+                    else:
+                        collection.delete_one({"_id": record["_id"], "cleanup_token": cleanup_token})
+                    deleted += 1
+                elif collection is None:
+                    self._activity_memory[thread_id].pop("cleanup_token", None)
+                elif not has_approval:
+                    collection.update_one({"_id": record["_id"], "cleanup_token": cleanup_token},
+                                          {"$unset": {"cleanup_token": ""}})
+            except Exception:
+                if collection is None:
+                    live = self._activity_memory.get(thread_id)
+                    if live:
+                        live.pop("cleanup_token", None)
+                else:
+                    collection.update_one({"_id": record["_id"], "cleanup_token": cleanup_token},
+                                          {"$unset": {"cleanup_token": ""}})
+                logger.warning("Expired conversation cleanup failed safely")
+        return deleted
 
     async def _verify_owner(self, owner_id: str, conversation_id: str) -> bool:
         checkpoint = await self.checkpointer.aget_tuple(self._config(owner_id, conversation_id))
@@ -166,7 +348,9 @@ class ConversationManager:
             raise ConversationNotFoundError("Conversation not found for this user.")
         return True
 
-    async def turn(self, *, authenticated_owner_id: str, text: str, conversation_id: str | None = None) -> ConversationTurn:
+    async def turn(self, *, authenticated_owner_id: str, text: str, conversation_id: str | None = None,
+                   event_callback: Any | None = None, personalization_summary: str = "",
+                   response_language_hint: str = "en-IN") -> ConversationTurn:
         owner_id = authenticated_owner_id.strip()
         if not owner_id or len(owner_id) > 128:
             raise ValueError("An authenticated owner ID is required.")
@@ -198,6 +382,8 @@ class ConversationManager:
         graph_input: dict[str, Any] = {
             "owner_id": owner_id,
             "conversation_id": conversation_id,
+            "personalization_summary": personalization_summary[:1200],
+            "response_language_hint": "hi-IN" if response_language_hint == "hi-IN" else "en-IN",
             "messages": [current_user_message],
             "current_user_message_id": current_user_message.id,
             "cart_verified_this_turn": False,
@@ -251,9 +437,88 @@ class ConversationManager:
                     logger.info("Discarded prior failed model-only turn from conversation history", extra={
                         "history_messages_removed": 2,
                     })
-            result = await self.graph.ainvoke(graph_input, config=self._config(owner_id, conversation_id))
-            await self._verify_owner(owner_id, conversation_id)
-            snapshot = await self.graph.aget_state(self._config(owner_id, conversation_id))
+            config = self._config(owner_id, conversation_id)
+            if event_callback is not None:
+                from langchain_core.callbacks import AsyncCallbackHandler
+
+                class SafeExecutionEvents(AsyncCallbackHandler):
+                    _labels = {
+                        "search_restaurants": "Searching restaurants", "get_menu": "Checking menu",
+                        "add_to_cart": "Updating cart", "add_items_to_cart": "Updating cart",
+                        "update_cart_quantity": "Updating cart", "remove_cart_item": "Updating cart",
+                        "replace_cart_item": "Updating cart", "view_cart": "Checking cart",
+                        "preview_order": "Preparing order preview", "list_orders": "Checking orders",
+                        "track_order": "Checking order status",
+                    }
+
+                    def __init__(self):
+                        self.started: dict[str, tuple[str, float]] = {}
+                        self.models: dict[str, float] = {}
+
+                    async def emit(self, name: str, data: dict[str, Any]):
+                        value = event_callback(name, data)
+                        if inspect.isawaitable(value):
+                            await value
+
+                    async def on_chat_model_start(self, _serialized, _messages, *, run_id, **kwargs):
+                        key = str(run_id)
+                        self.models[key] = time.perf_counter()
+                        await self.emit("model_processing", {"event_id": key})
+
+                    async def on_chat_model_end(self, _output, *, run_id, **kwargs):
+                        began = self.models.pop(str(run_id), None)
+                        if began is not None:
+                            await self.emit("model_completed", {"event_id": str(run_id),
+                                                                 "duration_ms": round((time.perf_counter() - began) * 1000),
+                                                                 "success": True})
+
+                    async def on_chat_model_error(self, _error, *, run_id, **kwargs):
+                        began = self.models.pop(str(run_id), None)
+                        if began is not None:
+                            await self.emit("model_failed", {"event_id": str(run_id),
+                                                              "duration_ms": round((time.perf_counter() - began) * 1000),
+                                                              "success": False})
+
+                    async def on_tool_start(self, serialized, _input_str, *, run_id, name=None, **kwargs):
+                        tool_name = name or (serialized or {}).get("name", "")
+                        label = self._labels.get(tool_name)
+                        if label:
+                            key = str(run_id)
+                            self.started[key] = (tool_name, time.perf_counter())
+                            await self.emit("tool_started", {"tool": tool_name, "label": label, "event_id": key})
+
+                    async def on_tool_end(self, _output, *, run_id, **kwargs):
+                        started = self.started.pop(str(run_id), None)
+                        if started:
+                            tool_name, began = started
+                            failed = (getattr(_output, "status", None) == "error"
+                                      or isinstance(_output, dict) and (
+                                          _output.get("isError") is True or isinstance(_output.get("error"), dict)
+                                      ))
+                            await self.emit("tool_failed" if failed else "tool_completed", {
+                                "tool": tool_name, "label": self._labels[tool_name], "event_id": str(run_id),
+                                "duration_ms": round((time.perf_counter() - began) * 1000), "success": not failed,
+                            })
+
+                    async def on_tool_error(self, _error, *, run_id, **kwargs):
+                        started = self.started.pop(str(run_id), None)
+                        if started:
+                            tool_name, began = started
+                            await self.emit("tool_failed", {"tool": tool_name, "label": self._labels[tool_name],
+                                                             "event_id": str(run_id),
+                                                             "duration_ms": round((time.perf_counter() - began) * 1000),
+                                                             "success": False})
+
+                config["callbacks"] = [SafeExecutionEvents()]
+            activity_thread_id = await self._activity_begin(owner_id, conversation_id)
+            activity_pending: bool | None = None
+            try:
+                result = await self.graph.ainvoke(graph_input, config=config)
+                await self._verify_owner(owner_id, conversation_id)
+                snapshot = await self.graph.aget_state(self._config(owner_id, conversation_id))
+                activity_pending = bool(_active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation"))
+            finally:
+                await self._activity_end(activity_thread_id, activity_pending)
         pending = snapshot.values.get("pending_confirmation")
         active = _active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation")
         if active and pending:
@@ -342,25 +607,31 @@ class ConversationManager:
             except (AttributeError, TypeError, ValueError):
                 expired = True
             resume_decision = "expire" if expired else decision
-            result = await self.graph.ainvoke(
-                Command(resume={"pending_preview_id": pending_preview_id, "decision": resume_decision}),
-                config=config,
-            )
-            if not await self._verify_owner(owner_id, canonical_id):
-                raise ConversationNotFoundError("Conversation not found for this user.")
-            final = await self.graph.aget_state(config)
-            following_interrupt = _active_interrupt(final)
-            if following_interrupt:
-                next_stage = following_interrupt.get("stage")
+            thread_id = await self._activity_begin(owner_id, canonical_id)
+            remains_pending: bool | None = None
+            try:
+                await self.graph.ainvoke(
+                    Command(resume={"pending_preview_id": pending_preview_id, "decision": resume_decision}),
+                    config=config,
+                )
+                if not await self._verify_owner(owner_id, canonical_id):
+                    raise ConversationNotFoundError("Conversation not found for this user.")
+                final = await self.graph.aget_state(config)
+                following_interrupt = _active_interrupt(final)
+                remains_pending = bool(following_interrupt)
+                if following_interrupt:
+                    next_stage = following_interrupt.get("stage")
+                    return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
+                            "status": "pending_approval", "approval_stage": next_stage,
+                            "assistant_message": _preview_prompt(pending.get("preview", {}), next_stage),
+                            "preview": pending.get("preview", {})}
+                values = final.values
+                status = values.get("approval_status", "failed")
                 return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
-                        "status": "pending_approval", "approval_stage": next_stage,
-                        "assistant_message": _preview_prompt(pending.get("preview", {}), next_stage),
-                        "preview": pending.get("preview", {})}
-            values = final.values
-            status = values.get("approval_status", "failed")
-            return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
-                    "status": status, "assistant_message": _approval_message(status),
-                    "order": values.get("placed_order"), "error_code": values.get("failure_code")}
+                        "status": status, "assistant_message": _approval_message(status),
+                        "order": values.get("placed_order"), "error_code": values.get("failure_code")}
+            finally:
+                await self._activity_end(thread_id, remains_pending)
 
     async def resume_cancellation(self, *, authenticated_owner_id: str, conversation_id: str,
                                   order_id: str, decision: str) -> dict[str, Any]:
@@ -379,16 +650,22 @@ class ConversationManager:
                 raise ValueError("No pending cancellation exists for this conversation.")
             if active.get("order_id") != order_id or pending.get("order_id") != order_id:
                 raise ValueError("Pending order ID does not match.")
-            result = await self.graph.ainvoke(Command(resume={"order_id": order_id, "decision": decision}), config=config)
-            if not await self._verify_owner(authenticated_owner_id, canonical_id):
-                raise ConversationNotFoundError("Conversation not found for this user.")
-            final = await self.graph.aget_state(config)
-            values = final.values
-            status = values.get("cancellation_status", "failed")
-            return {"conversation_id": canonical_id, "order_id": order_id, "status": status,
-                    "assistant_message": _cancellation_message(status),
-                    "cancellation": values.get("cancellation_result"),
-                    "error_code": values.get("failure_code")}
+            thread_id = await self._activity_begin(authenticated_owner_id, canonical_id)
+            remains_pending: bool | None = None
+            try:
+                await self.graph.ainvoke(Command(resume={"order_id": order_id, "decision": decision}), config=config)
+                if not await self._verify_owner(authenticated_owner_id, canonical_id):
+                    raise ConversationNotFoundError("Conversation not found for this user.")
+                final = await self.graph.aget_state(config)
+                remains_pending = bool(_active_interrupt(final, "order_cancellation"))
+                values = final.values
+                status = values.get("cancellation_status", "failed")
+                return {"conversation_id": canonical_id, "order_id": order_id, "status": status,
+                        "assistant_message": _cancellation_message(status),
+                        "cancellation": values.get("cancellation_result"),
+                        "error_code": values.get("failure_code")}
+            finally:
+                await self._activity_end(thread_id, remains_pending)
 
     async def history(self, *, authenticated_owner_id: str, conversation_id: str) -> dict[str, Any]:
         try:
@@ -399,7 +676,11 @@ class ConversationManager:
         async with self._lock(owner_id, canonical_id):
             if not await self._verify_owner(owner_id, canonical_id):
                 raise ConversationNotFoundError("Conversation not found for this user.")
-            snapshot = await self.graph.aget_state(self._config(owner_id, canonical_id))
+            thread_id = await self._activity_begin(owner_id, canonical_id)
+            try:
+                snapshot = await self.graph.aget_state(self._config(owner_id, canonical_id))
+            finally:
+                await self._activity_end(thread_id)
         messages = []
         for item in snapshot.values.get("messages", []):
             kind = getattr(item, "type", "")
@@ -435,7 +716,23 @@ class ConversationManager:
         async with self._lock(authenticated_owner_id, canonical_id):
             if not await self._verify_owner(authenticated_owner_id, canonical_id):
                 raise ConversationNotFoundError("Conversation not found for this user.")
-            await self.checkpointer.adelete_thread(owner_scoped_thread_id(authenticated_owner_id, canonical_id))
+            config = self._config(authenticated_owner_id, canonical_id)
+            snapshot = await self.graph.aget_state(config)
+            pending = _active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation")
+            if pending:
+                raise ConversationPendingError(snapshot.values.get("pending_confirmation")
+                                               or snapshot.values.get("pending_cancellation") or {},
+                                               "cancellation" if pending.get("kind") == "order_cancellation" else "approval")
+            thread_id = await self._activity_begin(authenticated_owner_id, canonical_id)
+            try:
+                await self.checkpointer.adelete_thread(thread_id)
+                collection = self._activity_collection()
+                if collection is None:
+                    self._activity_memory.pop(thread_id, None)
+                else:
+                    collection.delete_one({"thread_id": thread_id, "owner_id": authenticated_owner_id})
+            finally:
+                await self._activity_end(thread_id)
 
 
 @contextmanager
@@ -465,4 +762,5 @@ def open_conversation_manager(settings: Settings):
             history_max_messages=settings.agent_history_max_messages,
             history_token_budget=settings.agent_history_token_budget,
             provider_url=str(settings.llm_base_url), model_name=settings.llm_model,
+            retention_hours=settings.agent_conversation_retention_hours,
         )

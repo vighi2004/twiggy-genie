@@ -23,4 +23,66 @@ export function createAiApi(apiRequest) {
   };
 }
 
+export function buildStreamRequestPayload(message, requestId, personalizationEnabled = true) {
+  const payload = { message, request_id: requestId };
+  // Omit the current default so a pre-G2 strict AI service can still accept the stream request.
+  if (personalizationEnabled === false) payload.personalization_enabled = false;
+  return payload;
+}
+
+export async function streamConversation({ conversationId, message, token, requestId = crypto.randomUUID(), personalizationEnabled = true, responseLanguage = 'en-IN', onEvent }) {
+  const path = conversationId
+    ? `/api/conversations/${encodeURIComponent(conversationId)}/messages/stream`
+    : '/api/conversations/stream';
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream', 'X-Genie-Response-Language': responseLanguage },
+    body: JSON.stringify(buildStreamRequestPayload(message, requestId, personalizationEnabled)),
+  });
+  if (!response.ok) {
+    let payload = {};
+    try { payload = await response.json(); } catch { /* retain a bounded generic error */ }
+    const error = new Error(payload.error?.message || 'Genie stream could not start.');
+    error.code = payload.error?.code || 'STREAM_REQUEST_FAILED';
+    error.status = response.status;
+    error.response = payload;
+    throw error;
+  }
+  if (!response.body) throw new Error('Streaming is not available in this browser.');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result = null;
+  let terminalError = null;
+  const dispatch = (block) => {
+    let event = 'message';
+    const data = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    }
+    if (!data.length) return;
+    let parsed;
+    try { parsed = JSON.parse(data.join('\n')); } catch { return; }
+    onEvent?.(event, parsed);
+    if (event === 'final_response') result = parsed.result;
+    if (event === 'error') {
+      terminalError = new Error(parsed.message || 'Genie could not complete this request safely.');
+      terminalError.code = parsed.code;
+      terminalError.streamError = true;
+    }
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() || '';
+    blocks.forEach(dispatch);
+    if (done) break;
+  }
+  if (!result && terminalError) throw terminalError;
+  if (!result) throw new Error('Genie stream ended before a final response. Reconnect with the same request ID to retrieve the result.');
+  return result;
+}
+
 export const aiApi = createAiApi(request);

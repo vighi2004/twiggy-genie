@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+import asyncio
 from contextlib import asynccontextmanager
 
 import httpx
@@ -20,19 +21,43 @@ settings = get_settings()
 
 
 def create_app(backend_api_client: BackendApiClient | None = None, conversation_manager=None) -> FastAPI:
+    async def cleanup_loop(manager):
+        try:
+            await manager.register_existing_threads()
+        except Exception:
+            # Existing checkpoints without metadata remain untouched if safe backfill cannot be verified.
+            pass
+        while True:
+            try:
+                await manager.expire_inactive()
+            except Exception:
+                # Cleanup is best-effort and never interrupts authenticated chat traffic.
+                pass
+            await asyncio.sleep(settings.agent_conversation_cleanup_interval_seconds)
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         if backend_api_client is not None:
             application.state.backend_api_client = backend_api_client
             if conversation_manager is not None:
                 application.state.conversation_manager = conversation_manager
-                async with mcp_server.session_manager.run():
-                    yield
+                cleanup = asyncio.create_task(cleanup_loop(conversation_manager))
+                try:
+                    async with mcp_server.session_manager.run():
+                        yield
+                finally:
+                    cleanup.cancel()
+                    await asyncio.gather(cleanup, return_exceptions=True)
             else:
                 with open_conversation_manager(settings) as manager:
                     application.state.conversation_manager = manager
-                    async with mcp_server.session_manager.run():
-                        yield
+                    cleanup = asyncio.create_task(cleanup_loop(manager))
+                    try:
+                        async with mcp_server.session_manager.run():
+                            yield
+                    finally:
+                        cleanup.cancel()
+                        await asyncio.gather(cleanup, return_exceptions=True)
             return
 
         timeout = httpx.Timeout(settings.http_timeout_seconds)
@@ -42,13 +67,23 @@ def create_app(backend_api_client: BackendApiClient | None = None, conversation_
             application.state.backend_api_client = BackendApiClient(backend_http)
             if conversation_manager is not None:
                 application.state.conversation_manager = conversation_manager
-                async with mcp_server.session_manager.run():
-                    yield
+                cleanup = asyncio.create_task(cleanup_loop(conversation_manager))
+                try:
+                    async with mcp_server.session_manager.run():
+                        yield
+                finally:
+                    cleanup.cancel()
+                    await asyncio.gather(cleanup, return_exceptions=True)
             else:
                 with open_conversation_manager(settings) as manager:
                     application.state.conversation_manager = manager
-                    async with mcp_server.session_manager.run():
-                        yield
+                    cleanup = asyncio.create_task(cleanup_loop(manager))
+                    try:
+                        async with mcp_server.session_manager.run():
+                            yield
+                    finally:
+                        cleanup.cancel()
+                        await asyncio.gather(cleanup, return_exceptions=True)
 
     application = FastAPI(title="Twiggy Genie AI Service", version="0.1.0", lifespan=lifespan)
     application.add_middleware(MCPBearerAuthMiddleware)

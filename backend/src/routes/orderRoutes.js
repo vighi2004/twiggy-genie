@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/authenticate.js';
 import { approveHighValueOrder, placeOrder, previewOrder } from '../services/orderPreviewService.js';
-import { cancelOrder, getOrderDetail, getOrderHistory, trackOrder } from '../services/orderLifecycleService.js';
+import { cancelOrder, getOrderDetail, getOrderHistory, getOrderPreferences, trackOrder } from '../services/orderLifecycleService.js';
 
 const router = Router();
 router.use(authenticate);
@@ -32,6 +32,9 @@ router.post('/place', async (request, response, next) => {
 });
 router.get('/', async (request, response, next) => {
   try { return response.json({ orders: await getOrderHistory(request.user) }); } catch (error) { return next(error); }
+});
+router.get('/preferences', async (request, response, next) => {
+  try { return response.json(await getOrderPreferences(request.user)); } catch (error) { return next(error); }
 });
 router.get('/:orderId/track', async (request, response, next) => {
   try { return response.json({ tracking: await trackOrder(request.user, request.params.orderId) }); } catch (error) { return next(error); }

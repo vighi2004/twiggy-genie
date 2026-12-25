@@ -40,6 +40,8 @@ try {
   const cancellable = orderBase(); orders.set(String(cancellable._id), cancellable);
   const cancelled = await cancelOrder(owner, String(cancellable._id), new Date('2029-12-31T23:00:00.000Z'));
   assert.equal(cancelled.status, 'CANCELLED'); assert.equal(cancelled.status_history.at(-1).status, 'CANCELLED');
+  assert.equal(cancelled.eta_minutes, null); assert.equal(cancelled.estimated_delivery_at, null);
+  assert.equal(cancelled.delivery_notice, 'Delivery cancelled.');
   assert.equal(cancelled.items[0].quantity, 2); assert.equal(cancelled.cancellation_eligible, undefined);
   await assert.rejects(trackOrder(owner, String(cancellable._id), now).then(() => cancelOrder(owner, String(cancellable._id), now)), (error) => error.code === 'ORDER_TERMINAL');
   await assert.rejects(getOrderDetail(stranger, String(cancellable._id)), (error) => error.code === 'ORDER_NOT_FOUND');

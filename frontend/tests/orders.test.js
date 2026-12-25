@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
 import { createCheckoutApi } from '../src/services/checkoutApi.js';
 import { commerceApi } from '../src/services/commerceApi.js';
 
@@ -14,6 +15,8 @@ assert.deepEqual(calls.map(([path, options]) => [path, options.method || 'GET', 
   ['/api/orders', 'GET', 'jwt', undefined], ['/api/orders/order%2Fid', 'GET', 'jwt', undefined],
   ['/api/orders/order%2Fid/track', 'GET', 'jwt', undefined], ['/api/orders/order%2Fid/cancel', 'POST', 'jwt', {}],
 ]);
+await api.getTimeAwareRecommendations('jwt', false);
+assert.deepEqual(calls.at(-1), ['/api/recommendations/time-aware?personalization_enabled=false', { token: 'jwt' }]);
 const originalFetch = globalThis.fetch;
 let streamRequest;
 const receivedOrders = [];
@@ -34,6 +37,8 @@ const vite = await createServer({ configFile: fileURLToPath(new URL('../vite.con
 try {
   const { SafeMarkdown, OrderSuccess } = await vite.ssrLoadModule('/src/pages/GeniePage.jsx');
   const { OrderSummary, Status, Fact } = await vite.ssrLoadModule('/src/pages/OrdersPage.jsx');
+  const { MealPeriodRecommendations } = await vite.ssrLoadModule('/src/pages/HomePage.jsx');
+  const { default: HomeHeroCarousel, HOME_HERO_SLIDES, canAutoAdvance } = await vite.ssrLoadModule('/src/components/HomeHeroCarousel.jsx');
   const html = renderToStaticMarkup(React.createElement(SafeMarkdown, { text: '| Dish | Price |\n|---|---:|\n| **Idli** | ₹80 |\n\n- Fresh\n- *Warm*\n\n<script>alert(1)</script>' }));
   assert.match(html, /<table>/); assert.match(html, /<strong>Idli<\/strong>/); assert.match(html, /<ul>/); assert.match(html, /<em>Warm<\/em>/);
   assert.ok(!html.includes('<script>'), 'raw HTML must not render');
@@ -45,5 +50,30 @@ try {
   assert.match(cancelledStatus, /Delivery cancelled/); assert.match(cancelledStatus, /text-\[#873e2c\]/);
   const cancelledFact = renderToStaticMarkup(React.createElement(Fact, { label: 'Delivery', value: 'Delivery cancelled' }));
   assert.match(cancelledFact, /Delivery cancelled/);
+  const mealHtml = renderToStaticMarkup(React.createElement(MealPeriodRecommendations, { data: { meal_label: 'Lunch', picks: [{ dish_id: 'D0001', name: 'Veg Thali', price: 220, restaurant_name: 'Fresh House', cuisine: 'North Indian' }] } }));
+  assert.match(mealHtml, /Lunch picks for you/); assert.match(mealHtml, /Veg Thali/); assert.match(mealHtml, /Fresh House/);
+  const noMealHtml = renderToStaticMarkup(React.createElement(MealPeriodRecommendations, { data: { meal_label: 'Late-night meals', picks: [], message: 'No restaurants are open.' } }));
+  assert.match(noMealHtml, /No restaurants are open/);
+  const carouselHtml = renderToStaticMarkup(React.createElement(HomeHeroCarousel));
+  assert.match(carouselHtml, /Food photography carousel/); assert.match(carouselHtml, /Pause slideshow/);
+  assert.match(carouselHtml, /Indian thali with dal, rice, roti and fresh salad/);
+  for (const label of ['Indian thali', 'Biryani', 'Masala dosa', 'Paneer meal', 'Indian dessert']) assert.ok(carouselHtml.includes(`Show ${label}`));
+  assert.equal((carouselHtml.match(/<img /g) || []).length, 1, 'only the first hero image is rendered before progressive preload');
+  assert.equal(HOME_HERO_SLIDES.length, 5);
+  for (const slide of HOME_HERO_SLIDES) {
+    const fileName = slide.src.split('/').at(-1);
+    const assetPath = new URL(`../public/images/home-carousel/${fileName}`, import.meta.url);
+    assert.ok(existsSync(assetPath), `${fileName} is stored locally`);
+    const bytes = readFileSync(assetPath);
+    assert.equal(bytes.subarray(0, 4).toString(), 'RIFF'); assert.equal(bytes.subarray(8, 12).toString(), 'WEBP');
+    assert.ok(bytes.length < 250_000, `${fileName} is optimized`);
+  }
+  assert.equal(canAutoAdvance({ reducedMotion: false, manuallyPaused: false, hovered: false, keyboardFocused: false, documentVisible: true }), true);
+  for (const state of [
+    { reducedMotion: true }, { manuallyPaused: true }, { hovered: true },
+    { keyboardFocused: true }, { documentVisible: false },
+  ]) assert.equal(canAutoAdvance({ reducedMotion: false, manuallyPaused: false, hovered: false, keyboardFocused: false, documentVisible: true, ...state }), false);
+  const css = readFileSync(new URL('../src/styles/index.css', import.meta.url), 'utf8');
+  assert.match(css, /opacity 600ms ease/); assert.match(css, /prefers-reduced-motion: reduce/);
 } finally { await vite.close(); }
 console.log('PASS: authenticated order API paths, safe Markdown, simulated success card, and cancelled delivery wording/style');

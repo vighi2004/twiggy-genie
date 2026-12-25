@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createProfileApi } from '../src/services/profileApi.js';
 import { getProtectedRouteDecision } from '../src/utils/protectedRouteDecision.js';
+import { getAuthDestination, withAuthDestination } from '../src/utils/authReturnTo.js';
 import {
   ALLERGEN_OPTIONS,
   DIETARY_PREFERENCES,
@@ -84,9 +85,15 @@ test('profile and address services use the authenticated Express contracts', asy
 });
 
 test('protected route decisions preserve the internal return path and reject anonymous access', () => {
-  assert.deepEqual(getProtectedRouteDecision({ isAuthenticated: false, status: 'anonymous', pathname: '/profile', search: '?tab=addresses' }), {
-    kind: 'redirect', to: '/login', state: { from: '/profile?tab=addresses' },
+  const invite = '/groups/join/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+  const decision = getProtectedRouteDecision({ isAuthenticated: false, status: 'anonymous', pathname: invite });
+  assert.deepEqual(decision, {
+    kind: 'redirect', to: `/login?returnTo=${encodeURIComponent(invite)}`, state: { from: invite },
   });
+  const authLocation = { search: new URL(decision.to, 'https://twiggy.invalid').search, state: decision.state };
+  assert.equal(getAuthDestination(authLocation), invite, 'URL-carried return survives auth route refreshes');
+  assert.equal(withAuthDestination('/signup', invite), `/signup?returnTo=${encodeURIComponent(invite)}`);
+  assert.equal(getAuthDestination({ search: '?returnTo=https%3A%2F%2Fevil.invalid', state: { from: '//evil.invalid' } }), '/', 'external return paths fail closed');
   assert.deepEqual(getProtectedRouteDecision({ isAuthenticated: false, status: 'loading', pathname: '/profile' }), { kind: 'loading' });
   assert.deepEqual(getProtectedRouteDecision({ isAuthenticated: true, status: 'authenticated', pathname: '/profile' }), { kind: 'allow' });
 });

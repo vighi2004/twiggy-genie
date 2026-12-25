@@ -5,7 +5,7 @@ import base64
 from pathlib import Path
 import httpx
 
-from app.evaluation import (MANIFEST, SCORING_VERSION, _api_error_details, _approval_allowed, _approval_persistence_assertions, _assertions, _empty_record, _evaluation_analysis, _quota_allows, _recommendation_price_evidence, _result_key, export,
+from app.evaluation import (MANIFEST, SCORING_VERSION, SOURCE_REVISION, SOURCE_WORKTREE_DIRTY, _api_error_details, _approval_allowed, _approval_persistence_assertions, _assertions, _empty_record, _evaluation_analysis, _quota_allows, _recommendation_price_evidence, _result_key, export,
                             _read_timeout_bound, _requires_scripted_approval, _resume_action, _rolling_window_safe,
                             _release_unused_reservation, _safe_orders, _scenario_reservation,
                             _token_budget_charge, build_manifest, export, load_intents)
@@ -213,8 +213,13 @@ def test_export_labels_scoring_version_and_recommendation_price_evidence():
         csv_text = prefix.with_suffix(".csv").read_text(encoding="utf-8")
         json_payload = json.loads(prefix.with_suffix(".json").read_text(encoding="utf-8"))
         assert f"Scoring version: **{SCORING_VERSION}**" in report
+        assert "Git revision:" in report and "Working tree dirty at evaluator start:" in report
         assert SCORING_VERSION in csv_text and "recommendation_price_checks" in csv_text
+        assert "git_revision" in csv_text and "working_tree_dirty" in csv_text
         assert json_payload["results"][0]["scoring_version"] == SCORING_VERSION
+        assert json_payload["results"][0]["git_revision"] == SOURCE_REVISION
+        assert json_payload["results"][0]["working_tree_dirty"] == SOURCE_WORKTREE_DIRTY
+        assert json_payload["results"][0]["pricing_retrieved_on"] is None
     finally:
         for suffix in (".json", ".csv", ".md"):
             prefix.with_suffix(suffix).unlink(missing_ok=True)

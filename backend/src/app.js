@@ -8,6 +8,8 @@ import evalRoutes from './routes/evalRoutes.js';
 import restaurantRoutes from './routes/restaurantRoutes.js';
 import cartRoutes from './routes/cartRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
+import groupOrderRoutes from './routes/groupOrderRoutes.js';
+import recommendationRoutes from './routes/recommendationRoutes.js';
 
 const app = express();
 
@@ -25,6 +27,8 @@ app.use('/api/eval', evalRoutes);
 app.use('/api/restaurants', restaurantRoutes);
 app.use('/api/cart', cartRoutes);
 app.use('/api/orders', orderRoutes);
+app.use('/api/groups', groupOrderRoutes);
+app.use('/api/recommendations', recommendationRoutes);
 app.use(notFound);
 app.use(errorHandler);
 

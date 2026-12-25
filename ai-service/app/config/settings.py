@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     agent_max_tool_calls: int = Field(default=8, ge=1, le=16)
     agent_checkpoint_mongodb_uri: SecretStr | None = None
     agent_checkpoint_db_name: str = Field(default="twiggy_agent_memory", min_length=1, max_length=63)
+    agent_conversation_retention_hours: int = Field(default=24, ge=24, le=24)
+    agent_conversation_cleanup_interval_seconds: int = Field(default=300, ge=30, le=3600)
     agent_history_max_messages: int = Field(default=40, ge=4, le=200)
     agent_history_token_budget: int = Field(default=3000, ge=512, le=32000)
 

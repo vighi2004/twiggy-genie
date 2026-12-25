@@ -8,6 +8,8 @@ export function createCheckoutApi(request) {
     approveHighValue: (token, confirmationId) => request(`/api/orders/confirmations/${encodeURIComponent(confirmationId)}/approve-high-value`, { method: 'POST', token, body: {} }),
     placeOrder: (token, confirmationId) => request('/api/orders/place', { method: 'POST', token, body: { confirmation_id: confirmationId } }),
     getOrders: (token) => request('/api/orders', { token }),
+    getOrderPreferences: (token) => request('/api/orders/preferences', { token }),
+    getTimeAwareRecommendations: (token, personalizationEnabled = true) => request(`/api/recommendations/time-aware?personalization_enabled=${personalizationEnabled ? 'true' : 'false'}`, { token }),
     getOrder: (token, orderId) => request(`/api/orders/${encodeURIComponent(orderId)}`, { token }),
     trackOrder: (token, orderId) => request(`/api/orders/${encodeURIComponent(orderId)}/track`, { token }),
     cancelOrder: (token, orderId) => request(`/api/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST', token, body: {} }),

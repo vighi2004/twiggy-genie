@@ -170,7 +170,8 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                     "order_id": "0123456789abcdef01234567", "restaurant": {"id": "R001", "name": "Test Kitchen"},
                     "items": [{"dish_id": "D0001", "name": "Safe Idli", "quantity": 2,
                                "unit_price": 1200, "line_total": 2400}],
-                    "total": 2400, "eta_minutes": 14, "status": "CANCELLED",
+                    "total": 2400, "eta_minutes": None, "estimated_delivery_at": None, "status": "CANCELLED",
+                    "delivery_notice": "Delivery cancelled.",
                     "status_history": [
                         {"status": "PLACED", "at": "2026-12-22T10:00:00.000Z"},
                         {"status": "CANCELLED", "at": "2026-12-22T10:00:01.000Z"},
@@ -521,7 +522,7 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                 assert tracked_data["status_history"][0]["status"] == "PLACED"
                 assert foreign_track_data["error"]["code"] == "ORDER_NOT_FOUND"
                 assert cancelled_data["cancelled"] is True and cancelled_data["status"] == "CANCELLED"
-                assert cancelled_data["total"] == 2400 and cancelled_data["eta_minutes"] == 14
+                assert cancelled_data["total"] == 2400 and cancelled_data["eta_minutes"] is None
                 assert cancelled_data["items"][0]["quantity"] == 2
                 assert "address" not in cancelled_data
                 assert cutoff_cancel_data["error"]["code"] == "CANCELLATION_NOT_ALLOWED"

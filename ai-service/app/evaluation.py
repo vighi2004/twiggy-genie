@@ -34,6 +34,27 @@ SAFE_CATEGORIES = {
 }
 
 
+def _source_revision() -> tuple[str, bool | None]:
+    """Identify the checked-out source used by this evaluator process."""
+    try:
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+            text=True, check=True, timeout=3,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=ROOT, capture_output=True,
+            text=True, check=True, timeout=3,
+        ).stdout
+        if re.fullmatch(r"[0-9a-fA-F]{40,64}", revision):
+            return revision, bool(status.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unavailable", None
+
+
+SOURCE_REVISION, SOURCE_WORKTREE_DIRTY = _source_revision()
+
+
 def load_intents(path: Path = DATASET) -> list[dict[str, Any]]:
     intents = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(intents, list) or len(intents) != 40:
@@ -346,10 +367,12 @@ def _evaluation_analysis(scenario: dict[str, Any], response: dict[str, Any], car
 def _empty_record(scenario: dict[str, Any], mode: str) -> dict[str, Any]:
     return {"intent_id": scenario["intent_id"], "category": scenario["category"], "mode": mode,
             "scoring_version": SCORING_VERSION,
+            "git_revision": SOURCE_REVISION, "working_tree_dirty": SOURCE_WORKTREE_DIRTY,
             "status": "not_run", "expected_outcome": scenario["expected_outcome"], "observed_outcome": {},
             "assertions": {}, "guardrail_violations": [], "tool_calls": 0, "model_calls": 0,
             "model_attempts": 0, "tool_names": [], "input_tokens": 0, "output_tokens": 0,
             "tool_call_counts": {}, "provider_usage_reported": None,
+            "pricing_retrieved_on": None,
             "request_budget_charge": 0, "token_budget_charge": 0,
             "active_latency_ms": 0, "pacing_wait_ms": 0, "estimated_provider_cost_usd": None,
             "actual_billed_cost_usd": None, "error": None}
@@ -430,7 +453,8 @@ async def run_live(scenarios: list[dict[str, Any]], *, base_url: str, pacing: fl
                    input_budget: int, output_budget: int, max_tool_calls: int, tool_timeout: float,
                    read_timeout: float | None, attempt_pacing: float,
                    provider_rpm_limit: int, provider_tpm_limit: int,
-                   provider_name: str = "unknown", model_name: str = "unknown") -> list[dict[str, Any]]:
+                   provider_name: str = "unknown", model_name: str = "unknown",
+                   pricing_retrieved_on: str | None = None) -> list[dict[str, Any]]:
     prior_rows = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else []
     prior = {_result_key(row): row for row in prior_rows}
     today = datetime.now(timezone.utc).date().isoformat()
@@ -445,6 +469,8 @@ async def run_live(scenarios: list[dict[str, Any]], *, base_url: str, pacing: fl
         row = prior.get(key, _empty_record(scenario, "live"))
         row.setdefault("provider", provider_name)
         row.setdefault("model", model_name)
+        row.setdefault("pricing_source", _pricing_source(provider_name, model_name))
+        row.setdefault("pricing_retrieved_on", pricing_retrieved_on)
         results.append(row)
     per_attempt_tokens = input_budget + output_budget
     reserve_requests, reserve_tokens = _scenario_reservation(iterations=max_iterations, attempts=max_attempts,
@@ -626,7 +652,7 @@ async def run_live(scenarios: list[dict[str, Any]], *, base_url: str, pacing: fl
                                                                if rate_in is not None and rate_out is not None else None),
                                "actual_billed_cost_usd": None, "approval_events": approval_events,
                                "pricing_source": _pricing_source(provider_name, model_name),
-                               "pricing_retrieved_on": "2026-12-24",
+                               "pricing_retrieved_on": pricing_retrieved_on,
                                "error": None})
             except Exception as error:
                 safe_error = _failure(error)
@@ -702,11 +728,11 @@ def export(results: list[dict[str, Any]], prefix: Path, mode: str) -> None:
     prefix.parent.mkdir(parents=True, exist_ok=True)
     (prefix.with_suffix(".json")).write_text(json.dumps({"mode": mode, "generated_at": datetime.now(timezone.utc).isoformat(),
                                                         "results": results}, indent=2, ensure_ascii=False), encoding="utf-8")
-    fields = ["intent_id", "provider", "model", "scoring_version", "category", "mode", "status", "expected_outcome", "observed_outcome", "recommendation_price_checks", "assertions",
+    fields = ["intent_id", "provider", "model", "git_revision", "working_tree_dirty", "scoring_version", "category", "mode", "status", "expected_outcome", "observed_outcome", "recommendation_price_checks", "assertions",
               "guardrail_violations", "tool_names", "tool_call_counts", "tool_calls", "model_calls", "model_attempts", "input_tokens", "output_tokens", "provider_usage_reported",
               "provider_tokens_per_minute_limit", "provider_tokens_remaining", "provider_requests_per_day_limit", "provider_requests_remaining",
               "request_budget_charge", "token_budget_charge", "active_latency_ms", "pacing_wait_ms",
-              "estimated_provider_cost_usd", "actual_billed_cost_usd", "approval_events", "error"]
+              "estimated_provider_cost_usd", "actual_billed_cost_usd", "pricing_source", "pricing_retrieved_on", "approval_events", "error"]
     with prefix.with_suffix(".csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fields); writer.writeheader()
         for row in results:
@@ -717,9 +743,14 @@ def export(results: list[dict[str, Any]], prefix: Path, mode: str) -> None:
     identity_text = ", ".join(f"{provider} / {model}" for provider, model in identities) or "none"
     scoring_versions = sorted({str(row.get("scoring_version", "legacy-unversioned")) for row in results})
     scoring_text = ", ".join(scoring_versions) or "none"
+    revisions = sorted({str(row.get("git_revision", "unavailable")) for row in results})
+    revision_text = ", ".join(revisions) or "unavailable"
+    dirty_states = sorted({str(row.get("working_tree_dirty", "unknown")) for row in results})
+    dirty_text = ", ".join(dirty_states) or "unknown"
     lines = ["# Twiggy intent evaluation", "", f"Mode: **{mode}**", f"Mapped scenarios: **{len(results)}**",
              f"Provider / model: **{identity_text}**",
              f"Scoring version: **{scoring_text}**",
+             f"Git revision: **{revision_text}**", f"Working tree dirty at evaluator start: **{dirty_text}**",
              f"Executed scenarios: **{len(ran)}**", f"Passed: **{passed}/{len(ran)}**" if mode == "live" else "Passed: **not measured (dry-run)**",
              f"Not run: **{sum(r['status']=='not_run' for r in results)}**", "",
              "Dry-run validates scenario selection and mapping only; it is not an agent evaluation.",
@@ -759,11 +790,18 @@ def main() -> None:
     parser.add_argument("--base-url", default=os.getenv("EVAL_BASE_URL", "http://127.0.0.1:8000"))
     parser.add_argument("--provider", default=os.getenv("EVAL_PROVIDER", "unknown"), help="Provider label stored with every result.")
     parser.add_argument("--model", default=os.getenv("EVAL_MODEL", os.getenv("LLM_MODEL", "unknown")), help="Model ID stored with every result.")
+    parser.add_argument("--pricing-retrieved-on", help="Date (YYYY-MM-DD) the listed provider rates were verified; omitted means unknown.")
     parser.add_argument("--commerce-url", default=os.getenv("BACKEND_BASE_URL", "http://127.0.0.1:5000"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--checkpoint", type=Path, default=EVAL_DIR / "live-checkpoint.json")
     parser.add_argument("--write-manifest", action="store_true", help="Write the current versioned scenarios manifest from the original dataset.")
     args = parser.parse_args()
+    if args.pricing_retrieved_on:
+        try:
+            if datetime.strptime(args.pricing_retrieved_on, "%Y-%m-%d").date().isoformat() != args.pricing_retrieved_on:
+                raise ValueError
+        except ValueError:
+            parser.error("--pricing-retrieved-on must be a real date in YYYY-MM-DD format.")
     if args.output is None:
         args.output = EVAL_DIR / ("dry-run" if args.dry_run else "live-run")
     scenarios = build_manifest()
@@ -801,7 +839,8 @@ def main() -> None:
                                        read_timeout=args.read_timeout_seconds, attempt_pacing=args.model_attempt_pacing_seconds,
                                        provider_rpm_limit=args.provider_requests_per_minute_limit,
                                        provider_tpm_limit=args.provider_tokens_per_minute_limit,
-                                       provider_name=args.provider, model_name=args.model))
+                                       provider_name=args.provider, model_name=args.model,
+                                       pricing_retrieved_on=args.pricing_retrieved_on))
         export(results, args.output, "live")
         print(f"live scenarios recorded={len(results)}; outputs={args.output}.json/.csv/.md")
 

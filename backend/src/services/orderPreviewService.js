@@ -71,6 +71,37 @@ export async function buildCurrentSnapshot(user, cart, session) {
   return snapshot;
 }
 
+export async function validateContributionItems(user, restaurantId, items, session, { enforceMemberCity = true } = {}) {
+  if (!Array.isArray(items) || !items.length) return { subtotalPaise: 0, items: [] };
+  const restaurant = await lean(Restaurant.findOne({ id: restaurantId }), session);
+  if (!restaurant || !restaurant.is_open) fail(409, 'RESTAURANT_CLOSED', 'The selected restaurant is not currently available.');
+  if (enforceMemberCity && restaurant.city !== user.city) fail(409, 'RESTAURANT_CITY_MISMATCH', 'The selected restaurant is outside this member’s delivery city.');
+  const quantities = new Map();
+  for (const item of items) {
+    if (!item || typeof item.dishId !== 'string' || !/^D\d{4}$/.test(item.dishId)
+        || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 99) {
+      fail(400, 'INVALID_GROUP_CONTRIBUTION', 'Group contributions need a current dish ID and a quantity from 1 to 99.');
+    }
+    quantities.set(item.dishId, (quantities.get(item.dishId) ?? 0) + item.quantity);
+    if (quantities.get(item.dishId) > 99) fail(400, 'INVALID_QUANTITY', 'Combined dish quantity cannot exceed 99.');
+  }
+  const dishes = await lean(Dish.find({ id: { $in: [...quantities.keys()] } }), session);
+  const byId = new Map(dishes.map((dish) => [dish.id, dish]));
+  let subtotalPaise = 0;
+  const canonicalItems = [...quantities].map(([dishId, quantity]) => {
+    const dish = byId.get(dishId);
+    if (!dish || dish.restaurant_id !== restaurantId) fail(409, 'DISH_NOT_AVAILABLE', 'A contributed dish is no longer in this restaurant’s menu.');
+    checkDish(dish, user);
+    const lineTotalPaise = dish.price * 100 * quantity;
+    subtotalPaise += lineTotalPaise;
+    return { dishId, quantity, unitPricePaise: dish.price * 100, lineTotalPaise };
+  });
+  if (!Number.isInteger(user.defaultBudget) || subtotalPaise > user.defaultBudget * 100) {
+    fail(409, 'BUDGET_EXCEEDED', 'This member’s group contribution exceeds their current budget.');
+  }
+  return { subtotalPaise, items: canonicalItems };
+}
+
 export async function previewOrder(user, now = new Date()) {
   const cart = await Cart.findOne({ userId: user._id }).lean();
   const snapshot = await buildCurrentSnapshot(user, cart);

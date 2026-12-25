@@ -13,6 +13,9 @@ const RestaurantMenuPage = lazy(() => import('./pages/RestaurantMenuPage.jsx'));
 const CartPage = lazy(() => import('./pages/CartPage.jsx'));
 const GeniePage = lazy(() => import('./pages/GeniePage.jsx'));
 const OrdersPage = lazy(() => import('./pages/OrdersPage.jsx'));
+const GroupOrderPage = lazy(() => import('./pages/GroupOrderPage.jsx'));
+const GroupInvitePage = lazy(() => import('./pages/GroupOrderPage.jsx').then((module) => ({ default: module.GroupInvitePage })));
+const MyGroupsPage = lazy(() => import('./pages/MyGroupsPage.jsx'));
 
 export default function App() {
   return (
@@ -27,6 +30,9 @@ export default function App() {
         <Route path="cart" element={<ProtectedRoute><CartPage /></ProtectedRoute>} />
         <Route path="orders" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
         <Route path="orders/:orderId" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
+        <Route path="groups" element={<ProtectedRoute><MyGroupsPage /></ProtectedRoute>} />
+        <Route path="groups/join/:inviteCode" element={<ProtectedRoute><GroupInvitePage /></ProtectedRoute>} />
+        <Route path="groups/:groupId" element={<ProtectedRoute><GroupOrderPage /></ProtectedRoute>} />
         <Route path="profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

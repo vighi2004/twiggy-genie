@@ -1,6 +1,6 @@
 # Twiggy Genie — Development Progress
 
-Last updated: 2026-12-24 (IST)
+Last updated: 2026-12-25 (IST)
 Target: Saturday, 26 December 2026, 8 PM IST (internal)
 Official deadline: Sunday, 27 December 2026, 11:59 PM IST (verify on challenge portal)
 
@@ -10,7 +10,7 @@ Official deadline: Sunday, 27 December 2026, 11:59 PM IST (verify on challenge p
 - [x] Verify repository structure, planning documents and supplied dataset.
 - [ ] Implement and verify application modules.
 
-Current tasks: T08 is IN PROGRESS; T10 is IMPLEMENTED (UNVERIFIED for live SSE and high-value frontend flows). The Groq LangGraph has owner-scoped multi-turn checkpoints, bounded history/reference context, and a bounded read-only model→MCP→model loop. Dedicated MongoDB checkpoint persistence, fresh-process recovery, owner isolation, reset and secret redaction have passed the live integration check with mocked model responses. Owner-scoped cart mutations, preview, explicit approval, placement and tracking are implemented for T08; live Groq end-to-end approval smoke is still pending.
+Current audit status (2026-12-25): local implementations and suites cover M1-M6, G1-G3 and B1-B4, but deployment readiness is NOT established. The current source tree has uncommitted feature changes; the root README is inadequate; no public runtime URL/Inspector evidence or current-version Groq pilot is recorded. Historical T08 and all live-model claims remain unverified against the final candidate. See docs/PRE_DEPLOYMENT_AUDIT.md for requirement mapping, saved-evaluation root causes, pilot instructions, and blockers. Time-aware B4 does not require weather: the plan marks it optional.
 T00 inspection, T01 backend scaffold and T02 Restaurant/Dish schemas plus idempotent dataset seed are verified. Dataset seeding was run twice and validated against the connected database.
 T09 is VERIFIED locally and against Atlas with mocked model responses. The reported repeated-search event was an MCP tool error (`MCP_TOOL_ERROR`, “The MCP tool returned an error.”); its underlying backend cause and transient status were not recorded. The current loop records safe tool name/error code or success/empty outcome, allows one exact retry for transient read errors, blocks identical repeats after valid results (including empty results), and keeps mutation no-retry behavior plus hard iteration/tool budgets. T08 live Groq end-to-end approval smoke remains pending.
 
@@ -33,8 +33,8 @@ Only mark VERIFIED when relevant checks have actually passed.
 | T09 | End-to-end guardrail tests, injection resistance and security hardening | VERIFIED (LOCAL + ATLAS) |
 | T10 | React Vite frontend and complete user journeys | IMPLEMENTED (UNVERIFIED: live SSE/high-value frontend) |
 | T11 | Intent evaluation, metrics and regression report | IMPLEMENTED (UNVERIFIED: live run pending) |
-| T12 | Streaming traces, preference memory, live tracking | NOT STARTED |
-| T13 | Voice, Hinglish, group ordering and contextual suggestions | NOT STARTED |
+| T12 | Streaming traces, preference memory, live tracking | IN PROGRESS (G1/G2 implemented locally; G3 pending) |
+| T13 | Voice, Hinglish, group ordering and contextual suggestions | IN PROGRESS (voice locally implemented; target-browser verification pending) |
 | T14 | Deployment, incognito smoke tests, README and walkthrough | NOT STARTED |
 
 Implement safety constraints alongside each relevant feature; T09 verifies and hardens them, not postpones them. Follow PLAN.md for feature priorities and schedule; this tracker is for handoff and may be subdivided into smaller tasks.
@@ -300,3 +300,102 @@ Final aggregate: 40/40 distinct official intents attempted; 50 rows (8 pass, 21 
 
 Recorded live ordering proof remains Intent 1 in `live-pilot-routing-v3.json`: search/menu/add/preview, no order before the primary approval, then one persisted matching `PLACED` order; assertions passed. Final 120B 38–40 sample is 1 pass / 2 fails / 0 errors. Cross-run/model/scoring/code revisions and earlier provider errors prevent treating this historical aggregate as a current-code benchmark.
 Final verification for this documentation pass: focused `tests/test_evaluation.py` — 22 passed; full `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short` — 101 passed in 43.74s; `py_compile` passed; `git diff --check` passed apart from existing LF/CRLF conversion notices. No provider requests.
+
+## 2026-12-25 - G1 live LangGraph activity SSE
+
+Implemented authenticated `POST /api/conversations/stream` and `POST /api/conversations/{id}/messages/stream`, preserving existing JSON endpoints. SSE events come from the actual graph turn and async model/MCP callbacks: request start, model processing/completion/failure, allowlisted tool start/completion/failure with measured durations, approval pending, final assistant response, and sanitized structured error. The responsive Genie activity panel shows meaningful tool labels, live elapsed time, actual durations, and terminal state. No model reasoning, tool arguments/results, credentials, prompts, or trace content are sent in activity events.
+
+Each stream requires a UUID request ID. Same-owner/same-input retries replay the process-local event log and final response; different input with the same ID returns 409. A background graph task continues after browser disconnect, preserving conversation lock, memory, owner check, and persisted human approval. Stream idempotency is process-local and not durable across restart/multiple workers; document this deployment limit.
+
+Verification: `ai-service: .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short` - 102 passed. `backend: npm test` passed. `frontend: npm test` passed. `frontend: npm run build` passed (Vite 7.3.8, 2,043 modules; Genie chunk 192.04 kB, entry 317.52 kB; existing 2.98 MB image remains). Initial frontend attempts hit sandbox `spawn EPERM`; reruns with process access passed. Focused stream tests cover auth, duplicate replay, conflicting request-ID reuse, event parsing, and tool activity rendering. No live Groq requests or live browser/Atlas stream test were made. G1 is implemented locally; live deployment and multi-worker replay remain unverified.
+
+## 2026-12-25 - G2 personalized recommendations
+
+Added authenticated `GET /api/orders/preferences`, computed from at most 100 of the signed-in user's persisted `DELIVERED` orders. Express deterministically ranks cuisines/restaurants/dishes and a rounded typical-spend quartile range, and verifies historical dish/restaurant IDs against the current catalog. It returns no addresses or historical item prices. Genie fetches this compact summary only for personalized wording and only when the request's `personalization_enabled` flag is true; the graph receives bounded current-turn ranking context, which is cleared on the next non-personalized turn. Current catalog tools, user restrictions, budget, availability and explicit instructions take precedence. No additional LLM request, automatic cart change, preview or placement is caused by history. Home displays the authenticated user's available patterns and a fresh-match Genie link. The opt-out is stored per user in browser local storage.
+
+Owner-reported manual G1 verification: the owner reports manually checking Genie activity in the app. This is recorded as owner-reported evidence and was not independently reproduced in this session.
+
+Focused tests cover delivered-only aggregation, current-catalog omission, owner isolation, empty history, English/Hinglish relevance, bounded/untrusted prompt data, turn-only injection, opt-out/no-fetch behavior, and Home recommendation/opt-out rendering. Verification: AI service full pytest suite - 106 passed; backend `npm test` passed including the new authenticated preferences endpoint integration; frontend `npm test` passed; frontend production build passed (Vite 7.3.8, 2,044 modules, Genie chunk 192.45 kB, entry 317.63 kB). No live Groq request. Live browser/Atlas data verification remains outstanding. G2 is implemented locally, not marked verified.
+
+## 2026-12-25 - B1 browser voice controls
+
+Genie now feature-detects browser `SpeechRecognition` / `webkitSpeechRecognition` for English (India) and Hindi. Recognition appends a final transcript to the editable draft and never submits it. Recording can be stopped. Assistant responses offer browser speech synthesis with a stop control, using the selected language. Unsupported capability, denied permission, missing microphone, no speech and service failures retain the text path and show a useful status. Audio is not uploaded to Twiggy or stored by the app; browser-native recognition may use its vendor's own service. Voice controls remain separate from all order/cancellation/high-value approval actions.
+
+Tests with mocked browser APIs cover supported and unsupported recognition/output, language selection, transcript delivery, denied permission, stop/cancel, Read Aloud UI and disabled fallback. Frontend `npm test` passed. Production build passed with Vite 7.3.8 (2,045 modules; Genie chunk 198.50 kB; entry 317.63 kB). No paid API or live Groq request. Target browser microphone, permission prompt, Hindi recognition and speech playback are unverified; browser/version support and available voices vary.
+
+## 2026-12-25 - Voice submission validation compatibility regression
+
+Root cause: the frontend sent `personalization_enabled: true` on every SSE request after G2. The AI service request model is strict (`extra="forbid"`), so a still-running pre-G2 process rejected that newly added field during Pydantic validation and returned HTTP 400 `INVALID_INPUT` with the intentionally sanitized message `Request input is invalid.` Typed and voice drafts use the same submit path; English/Hinglish/Hindi text and UUID request/conversation identifiers were not the cause. Current server source accepts the field and defaults it to true.
+
+The frontend now omits the default-true field and sends only `message` and `request_id`; explicit false remains sent for personalization opt-out. This preserves compatibility for normal requests against a pre-G2 strict service while retaining opt-out against the current service. The API continues to return sanitized validation errors without field details.
+
+Verification: AI service route tests passed (9 focused; full suite result recorded after completion). Frontend `npm test` passed, including typed and voice draft payloads in English, Hinglish, and Hindi. Frontend `npm run build` passed. No live Groq calls. Restart the AI service to load the current request schema and support opt-out; rebuild/reload the frontend to ship the payload compatibility change. No Commerce backend restart is required.
+Verification closeout: AI service full regression suite passed: `.venv\Scripts\python.exe -m pytest -p no:cacheprovider -q` — 109 passed in 46.81s. Frontend `npm test` passed after the final typed/recognition-to-draft cases; `npm run build` passed (Vite 7.3.8, 2,045 modules). `git diff --check` is run below as a final whitespace check. No Groq calls.
+## 2026-12-25 - Voice assistant lifecycle and diagnostics
+
+Manual browser testing found that changing voice language did not replace an active recognition object, so an old recognizer could return late events or continue under its old en-IN/hi-IN setting. AI invalidated stale recognizer generations, made transcript finalization idempotent, and added a no-final-result state. Auto read replies defaults on but is limited to voice-originated requests that the user manually submits. Speech is request-deduplicated, can be globally muted, uses a matching installed voice when available, and falls back safely when voice selection/autoplay is unavailable. Recording cancels speech first. Response language is provided as an allowed SSE header in the same model invocation. Activity fallback durations are calculated per item, and safe error codes are retained through SSE completion/failure.
+
+Confirmed issue: recognition lifecycle allowed a stale recognizer to survive language selection; identical activity durations came from assigning total stream duration to every still-active row at final response. The reported model/tool failure after searches did not have a captured runtime code, so its exact cause cannot be confirmed without a later reproduction. Sanitized codes now reach safe frontend messaging. No guardrail or MCP contract was changed, and no live Groq request was made.
+
+Checks: `.venv\Scripts\python.exe -m pytest -p no:cacheprovider -q` — 110 passed. Frontend `npm test` — passed. `npm run build` — passed (Vite 7.3.8, 2,045 modules). Real browser speech availability and autoplay remain dependent on browser, operating system, permissions, installed voices, and browser speech service behavior.
+### 2026-12-25 group ordering, cancelled ETA and conversation retention
+
+- Implemented authenticated group creation, hash-only 256-bit expiring invitation codes, protected join route with login return preservation, member-scoped contribution edits, optimistic version conflicts, host-only preview/approval/placement, independent group confirmation snapshots, and checkout through existing catalog/profile validation without touching personal carts.
+- Backend group tests verify invitation entropy/hash storage, strict private-field rejection, city checks, membership isolation and one-winner concurrent contribution updates. Local service mocks do not verify Atlas transaction behavior or multi-browser use.
+- Cancelled orders now serialize null ETA values and `Delivery cancelled.`; Genie chat also checks canonical `CANCELLED` before composing ETA text. Frontend order cards/tracking already use cancelled status.
+- Retention audit found fresh frontend context on login, New Chat reset, bounded active history and dynamic token budgeting already existed. Added 24-hour inactive cleanup metadata/worker; it protects active turns and pending approval/cancellation interrupts, verifies owner-scoped checkpoint state, and uses Mongo saver `adelete_thread` for checkpoints plus pending writes. Reset refuses to remove a thread with an unresolved approval.
+- Owner-reported manual browser verification: English and Hindi recognition, language switching, and automatic playback succeeded. This is recorded as owner-reported evidence, not independently reproduced by automation; mocked browser tests passed.
+- Verification: backend `npm test` passed; AI `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short` passed (112); frontend `npm test` and `npm run build` passed. No live Groq calls. Actual Mongo cleanup/transaction integration and group checkout browser flow remain unverified.
+
+### 2026-12-25 group invitation return, My Groups and host-city join
+
+- Root cause: the protected-route destination existed only in React Router transient state. Switching between login and signup or refreshing the auth form could lose it; AuthPage then selected `/`. An incognito open has no JWT, as designed, so it correctly requires authentication before joining.
+- The redirect now carries a validated internal `returnTo` path in the login URL and preserves it when switching login/signup. After authentication the original invitation route is restored. JWTs remain in AuthContext memory and are not written to local/session storage; full reload still requires login.
+- Added `GET /api/groups`, My Groups navigation, active owner-scoped membership cards, reopen behavior (including host preview restore), and a Join a group input accepting a current-origin invitation URL or raw code.
+- Removed the participant-profile-city equality check from group join/contribution validation only. Members can contribute to the host-city restaurant without profile mutation; diet, allergens and individual budget still apply. Host city/address/total budget remain authoritative at checkout.
+- Backend authenticated route integration confirms anonymous join rejection, Pune member joining a Mumbai-hosted group, owner-scoped active listing and unchanged saved city. Frontend regression covers return-path refresh/login/signup preservation, external redirect rejection, invitation parsing and My Groups navigation rendering.
+- No live Groq calls. Incognito browser retest remains pending.
+Final verification for the group invitation follow-up: backend `npm test` passed, including the authenticated `groupRoutes.integration.test.js`; frontend `npm test` passed; frontend `npm run build` passed with Vite 7.3.8 (2,050 modules). No Groq calls. Incognito/manual browser verification is still outstanding.
+
+### 2026-12-25 group contribution control fix
+
+- Confirmed remove-at-one root cause: the Minus control was disabled whenever quantity was one, making the handler's remove branch unreachable. It now remains enabled and sends a removal when decrementing one. A separate Trash/remove control is also available.
+- Hardened cross-dish/member updates: each action now carries the clicked canonical dish ID and the exact rendered group version in its mutation variables. The backend selector filters group ID/version plus the authenticated member and uses a positional array filter to replace only that member's contribution list. It no longer writes a stale whole-members snapshot.
+- Member sections use a stable group-scoped opaque render key (not display name or array index); dish rows use member key plus canonical dish ID. Duplicate names and the same dish in different members cannot collide in React keys. The raw Mongo user ID is not serialized.
+- Contribution success clears local preview state, invalidates the group query and refetches server state. Backend reads current catalog prices for member subtotals/combined total, and a mutation clears the server preview and increments the optimistic version.
+- Regression tests cover two different canonical dishes with the same display name, two same-named members contributing the same dish, per-member update isolation, stale version conflict, quantity changes, decrement-at-one and explicit removal. No live Groq calls.
+
+### Group checkout preview runtime error
+
+The browser console error was confirmed: `GroupOrderPage.jsx` rendered `<X />` for Reject preview after the icon import had been changed to the quantity-control icon set, but `X` was missing from the `lucide-react` import. Restored the import and extracted the checkout preview as a directly renderable component. Regression rendering now covers primary approval/rejection, separate high-value approval/rejection and approved placement/rejection states.
+
+Added a Babel-based undefined-identifier and JSX-component lint check over all frontend source `.js/.jsx` files and made `npm test` run it first. It reported no undefined references across 43 source files after the fix. Added a top-level React error boundary with a safe reload fallback so render-time exceptions do not leave a blank app. No backend checkout changes and no live Groq calls.
+
+Verification: frontend `npm test` passed (including undefined lint and checkout preview rendering); `npm run build` passed with Vite 7.3.8 (2,051 modules). Browser console retest remains pending.
+
+### Time-aware food recommendations (B4)
+
+Added an authenticated Express recommendation endpoint using the `Asia/Kolkata` timezone and configurable-in-code meal boundaries (06–11 breakfast, 11–16 lunch, 16–19 evening snacks, 19–23 dinner, and 23–06 late-night). Candidate dishes come from the real catalog and are filtered by authenticated city, `is_open` plus current restaurant hours, saved diet/allergens, and default budget. Meal-fit ranking uses persisted dish names because the official dish schema has no category/tag field. If no dish name clearly fits the period, the response marks safe open-menu results as fallback; otherwise it returns a useful empty result. Nothing is added or ordered automatically.
+
+Home now shows contextual meal picks and a no-match state. Existing preference opt-out still disables order-history ranking while leaving time-only suggestions active. Genie obtains a compact period hint and, if enabled, existing order-history signals in the same authenticated request only for recommendation-shaped messages. Explicit user requests and all backend safety restrictions remain higher priority. No added LLM calls, paid API, weather or location permission.
+
+Verification: backend `npm test` passed including injected clock boundaries, midnight/overnight hours, authenticated route access, diet/allergen/budget exclusions, closed/no-match fallback and opt-out. Frontend `npm test` passed including API and Home rendering. AI service `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` passed (114). Frontend production build passed (Vite 7.3.8, 2,051 modules). No live Groq requests. Owner reports successful group checkout manual verification; this remains owner-reported, not independently reproduced here. Live catalog/browser behavior remains unverified in this run. The dish-name meal-fit heuristic may miss dishes because the source data has no meal taxonomy.
+Configuration note: all five periods can be overridden with `TWIGGY_MEAL_BREAKFAST`, `TWIGGY_MEAL_LUNCH`, `TWIGGY_MEAL_EVENING_SNACKS`, `TWIGGY_MEAL_DINNER`, and `TWIGGY_MEAL_LATE_NIGHT` (`HH:mm-HH:mm`). Invalid/non-contiguous sets fall back to defaults; an injected-clock test covers a complete valid override.
+
+### Homepage visual polish
+
+Replaced the static Home hero photo with an accessible five-slide local carousel: the existing thali image, plus original generated biryani, masala dosa, paneer and Indian dessert photography. All five are resized and encoded as WebP in `frontend/public/images/home-carousel/` and are below 250 KB each. The thali is preloaded from `index.html`; remaining slides are preloaded progressively before activation. Slides advance every two seconds with a 600 ms opacity crossfade and a gentle zoom. Hover, keyboard focus, hidden-tab state and the pause/resume control suspend automatic movement. `prefers-reduced-motion` disables autoplay and reduces transitions/entrance motion. The homepage heading, description, green/cream/orange palette, hero layout and CTA routes remain in place. Added staggered hero copy, restrained CTA hover motion, and IntersectionObserver section reveals. No new frontend dependency; no commerce/AI behavior changed.
+
+Verification: frontend `npm test` passed; undefined-reference check covered 44 source files. Production Vite build passed with five local WebP assets included. Carousel tests check slide labels, first-slide-only rendering before progressive load, local WebP signatures and size bounds, autoplay pause conditions and reduced-motion styling. Browser/device-specific animation and screen reader manual checks were not performed.
+
+
+### Final compliance audit and evaluation reliability closeout (2026-12-25)
+
+- Read repository instructions, plan, architecture, progress, implementation prompts, dataset README, AI usage log, official intents/scenarios, and preserved live run artifacts. Mapped core, G1-G3, B1-B4 and engineering/submission requirements in `docs/PRE_DEPLOYMENT_AUDIT.md`. Time-aware IST suggestions meet B4; weather is explicitly optional in the plan/task prompt.
+- Verified locally the exact eight mandatory MCP names and typed input/output implementations, bearer validation on each stateless Streamable HTTP request, and public fresh-user `/api/eval/token` body/response contract. This is source/test evidence only; public origin/Inspector verification remains open.
+- Classified the historical 40-intent/50-attempt aggregate without modifying its files: 8 pass, 21 fail, 21 error; 14 `tool_use_failed`, 3 input-budget, 2 output truncation, 1 LLM request and 1 evaluation request errors. No 429 was in the aggregate. Historical safety labels are not proof of bypass; the three labels each had a documented evidence/scoring issue. Current routing and malformed-call retry fixes are offline-tested but not live revalidated. Latest 120B historical sample remains 1 pass/2 fail/0 error.
+- Added benchmark provenance fields to the evaluator: full Git SHA and dirty-tree state at process start, plus an explicitly supplied provider-pricing verification date. Unknown dates stay unknown; actual billed cost stays null. The same-model caveat is explicit: `--model` labels results and does not change the running AI service. Added an export regression. Historical artifacts were not edited.
+- Prepared a six-intent 120B pilot (IDs 1, 5, 6, 9, 11, 13) and quota-aware follow-up commands. At current assumptions it reserves 192,000 tokens and 24 model calls, so run only with at least that much remaining TPD and quota approval. Source intents do not include tracking or Hinglish, and ID 6 refers to an absent restaurant; audit documents separate supplemental smoke coverage and these limitations. No Groq request was made.
+- Historical repository commits cover Dec 21-25 (five days). Public visibility/live URL were not verified. Root README is only 14 bytes; competition deadline text conflicts (public rules page Dec 26, repository docs Dec 27); owner must verify portal. Current checkout is dirty.
+
+Verification performed after the audit change: backend `npm test` passed (the configured full suite); AI service `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short` passed **114**; frontend `npm test` passed including undefined-reference checks over 44 files; `npm run build` passed (Vite 7.3.8, 2,052 modules). The initial sandboxed frontend invocation stopped at esbuild `spawn EPERM`; rerun with approved process access passed. Evaluation-focused run passed 22 tests and six-intent dry-run mapped all six with no API/model/commerce request. `git diff --check` passed with existing LF/CRLF conversion notices. No live Groq or Atlas deployment benchmark was run. **Not deployment-ready** until README/submission materials, public runtime verification, owner-reviewed clean commit, and a current-code live pilot are complete.

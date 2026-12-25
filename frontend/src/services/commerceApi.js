@@ -3,6 +3,7 @@ import { createAuthApi } from './authApi.js';
 import { createProfileApi } from './profileApi.js';
 import { createCatalogApi } from './catalogApi.js';
 import { createCheckoutApi } from './checkoutApi.js';
+import { createGroupOrderApi } from './groupOrderApi.js';
 
 const baseUrl = import.meta.env?.VITE_COMMERCE_API_BASE_URL || '/commerce';
 const request = createHttpClient(baseUrl);
@@ -28,6 +29,7 @@ export const commerceApi = {
   health: () => request('/api/health'),
   restaurants: { search: catalog.searchRestaurants, getMenu: catalog.getMenu },
   checkout,
+  groups: createGroupOrderApi((...args) => commerceApi.request(...args)),
   streamOrder: (token, orderId, { signal, onUpdate, onError }) => {
     const base = import.meta.env?.VITE_COMMERCE_API_BASE_URL || '/commerce';
     return fetch(`${base}/api/orders/${encodeURIComponent(orderId)}/events`, { headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' }, signal }).then(async (response) => {

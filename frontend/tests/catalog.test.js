@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import React from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { createCatalogApi } from '../src/services/catalogApi.js';
 import { createCheckoutApi } from '../src/services/checkoutApi.js';
+import { createGroupOrderApi } from '../src/services/groupOrderApi.js';
+import { parseGroupInvitation } from '../src/utils/groupInvitations.js';
 
 const calls = [];
 const api = createCatalogApi(async (...args) => { calls.push(args); return { items: [], page: 1, pages: 0, total: 0 }; });
@@ -17,15 +21,37 @@ assert.equal(calls[1][1].token, 'user-token');
 await api.getMenu('user-token', 'R001/unsafe', { veg_type: 'veg', jain: true, allergens: 'peanut,soy', min_price: 100, max_price: 500, min_rating: 4 });
 assert.equal(calls[2][0], '/api/restaurants/R001%2Funsafe/menu?veg_type=veg&jain=true&allergens=peanut%2Csoy&min_price=100&max_price=500&min_rating=4');
 const checkout = createCheckoutApi(async (...args) => { calls.push(args); return {}; });
+const groups = createGroupOrderApi(async (...args) => { calls.push(args); return { groups: [] }; });
+await groups.list('group-token');
+await groups.join('group-token', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
+assert.deepEqual(calls.slice(-2).map(([path, options]) => [path, options.method || 'GET', options.token]), [
+  ['/api/groups', 'GET', 'group-token'], ['/api/groups/join', 'POST', 'group-token'],
+]);
+const contributionStart = calls.length;
+await groups.setContribution('group-token', 'group-a', 'D0001', 2, 4);
+await groups.setContribution('group-token', 'group-a', 'D0002', 1, 5);
+await groups.removeContribution('group-token', 'group-a', 'D0001', 6);
+assert.deepEqual(calls.slice(contributionStart).map(([path, options]) => [path, options.method, options.body, options.token]), [
+  ['/api/groups/group-a/contributions/D0001', 'PUT', { quantity: 2, version: 4 }, 'group-token'],
+  ['/api/groups/group-a/contributions/D0002', 'PUT', { quantity: 1, version: 5 }, 'group-token'],
+  ['/api/groups/group-a/contributions/D0001?version=6', 'DELETE', undefined, 'group-token'],
+], 'mutations preserve the selected canonical dish ID and expected version');
+assert.equal(parseGroupInvitation('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'), 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
+assert.equal(parseGroupInvitation('https://twiggy.test/groups/join/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'https://twiggy.test'), 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
+assert.equal(parseGroupInvitation('https://attacker.test/groups/join/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'https://twiggy.test'), null);
+assert.equal(parseGroupInvitation('not an invitation'), null);
+const checkoutStart = calls.length;
 await checkout.getCart('user-token');
+await checkout.getOrderPreferences('user-token');
 await checkout.addDish('user-token', 'D0001', 2, 7);
 await checkout.updateQuantity('user-token', 'D0001', 3, 8);
 await checkout.removeDish('user-token', 'D0001', 9);
 await checkout.previewOrder('user-token');
 await checkout.approveHighValue('user-token', 'opaque-confirmation-id');
 await checkout.placeOrder('user-token', 'opaque-confirmation-id');
-assert.deepEqual(calls.slice(3).map(([path, options]) => [path, options.method || 'GET', options.body, options.token]), [
+assert.deepEqual(calls.slice(checkoutStart).map(([path, options]) => [path, options.method || 'GET', options.body, options.token]), [
   ['/api/cart', 'GET', undefined, 'user-token'],
+  ['/api/orders/preferences', 'GET', undefined, 'user-token'],
   ['/api/cart/items', 'POST', { dish_id: 'D0001', quantity: 2, version: 7 }, 'user-token'],
   ['/api/cart/items/D0001', 'PATCH', { quantity: 3, version: 8 }, 'user-token'],
   ['/api/cart/items/D0001?version=9', 'DELETE', undefined, 'user-token'],
@@ -38,6 +64,12 @@ const vite = await createServer({ configFile: fileURLToPath(new URL('../vite.con
 try {
   const { DishCard } = await vite.ssrLoadModule('/src/pages/RestaurantMenuPage.jsx');
   const { CartLine, PreviewPanel } = await vite.ssrLoadModule('/src/pages/CartPage.jsx');
+  const { PersonalizedRecommendations } = await vite.ssrLoadModule('/src/pages/HomePage.jsx');
+  const { default: AppShell } = await vite.ssrLoadModule('/src/components/navigation/AppShell.jsx');
+  const { groupContributionChange } = await vite.ssrLoadModule('/src/pages/GroupOrderPage.jsx');
+  const { GroupCheckoutPreview } = await vite.ssrLoadModule('/src/pages/GroupOrderPage.jsx');
+  const { default: AppErrorBoundary } = await vite.ssrLoadModule('/src/components/routing/AppErrorBoundary.jsx');
+  const { AuthProvider } = await vite.ssrLoadModule('/src/context/AuthContext.jsx');
   const menuDish = { id: 'D0001', name: 'Paneer thali', veg_type: 'veg', jain_friendly: true, allergens: ['dairy'], price: 275, prep_minutes: 18, rating: 4.6, etaMinutes: 42 };
   const html = renderToStaticMarkup(React.createElement(DishCard, { dish: menuDish, restaurantOpen: true }));
   for (const expected of ['Paneer thali', 'Vegetarian', 'Jain friendly', 'Allergens: dairy', '₹275', 'Prep: about 18 min', 'about 42 min']) assert.ok(html.includes(expected), `menu rendering should include ${expected}`);
@@ -56,6 +88,57 @@ try {
   const expiredHtml = renderToStaticMarkup(React.createElement(PreviewPanel, { preview, expired: true, highValueApproved: false, disabled: false, onApprove() {}, onPlace() {}, onRefresh() {}, onCancel() {} }));
   assert.ok(expiredHtml.includes('Preview expired.'));
   assert.ok(expiredHtml.includes('Get a fresh preview'));
+  const recommendations = { data: { available: true, completed_order_count: 3,
+    cuisines: [{ name: 'South Indian', orders: 2 }],
+    dishes: [{ name: 'Masala Dosa', restaurant_name: 'Dosa House' }],
+    typical_spend: { low: 200, high: 400 } } };
+  const personalizedHtml = renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(PersonalizedRecommendations, { preferences: recommendations, enabled: true, onToggle() {} })));
+  assert.match(personalizedHtml, /Recommendations from your delivered orders/);
+  assert.match(personalizedHtml, /South Indian/);
+  assert.match(personalizedHtml, /Masala Dosa/);
+  assert.match(personalizedHtml, /Find a current match/);
+  const optedOutHtml = renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(PersonalizedRecommendations, { preferences: recommendations, enabled: false, onToggle() {} })));
+  assert.match(optedOutHtml, /not used for recommendations/);
+  assert.doesNotMatch(optedOutHtml, /Masala Dosa/);
+  const navClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const navigationHtml = renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(QueryClientProvider, { client: navClient },
+      React.createElement(AuthProvider, null, React.createElement(AppShell, null, React.createElement('p', null, 'content'))))));
+  assert.match(navigationHtml, /My Groups/, 'My Groups is present in desktop and mobile navigation');
+  assert.deepEqual(groupContributionChange('D0001', 1, 7, 'decrement'), { dishId: 'D0001', version: 7, remove: true }, 'decrement at one removes the selected canonical dish');
+  assert.deepEqual(groupContributionChange('D0002', 3, 7, 'increment'), { dishId: 'D0002', quantity: 4, version: 7 }, 'increment stays bound to its explicit dish ID');
+  assert.deepEqual(groupContributionChange('D0001', 4, 8, 'decrement'), { dishId: 'D0001', quantity: 3, version: 8 });
+  assert.deepEqual(groupContributionChange('D0002', 2, 8, 'remove'), { dishId: 'D0002', version: 8, remove: true });
+  const groupPreview = { items: [{ dish_id: 'D0001', name: 'Samosa', quantity: 2 }], total: 300,
+    address: { line: '12 Main Road', city: 'Mumbai' }, eta_minutes: 24,
+    expires_at: new Date(Date.now() + 60_000).toISOString(), high_value: false,
+    primary_approved: false, high_value_approved: false };
+  const groupPreviewHtml = renderToStaticMarkup(React.createElement(GroupCheckoutPreview, {
+    preview: groupPreview, busy: false, onApprove() {}, onApproveHighValue() {}, onPlace() {}, onReject() {},
+  }));
+  for (const expected of ['Review server preview', 'Samosa', 'Approve group preview', 'Reject preview']) {
+    assert.ok(groupPreviewHtml.includes(expected), `group preview renders ${expected}`);
+  }
+  assert.match(groupPreviewHtml, /<svg/, 'approval and rejection icons resolve during render');
+  const highValuePreviewHtml = renderToStaticMarkup(React.createElement(GroupCheckoutPreview, {
+    preview: { ...groupPreview, high_value: true, primary_approved: true }, busy: false,
+    onApprove() {}, onApproveHighValue() {}, onPlace() {}, onReject() {},
+  }));
+  assert.match(highValuePreviewHtml, /Approve high-value order separately/);
+  assert.match(highValuePreviewHtml, /Reject preview/);
+  const approvedPreviewHtml = renderToStaticMarkup(React.createElement(GroupCheckoutPreview, {
+    preview: { ...groupPreview, primary_approved: true }, busy: false,
+    onApprove() {}, onApproveHighValue() {}, onPlace() {}, onReject() {},
+  }));
+  assert.match(approvedPreviewHtml, /Place group order/);
+  assert.match(approvedPreviewHtml, /Reject preview/);
+  class FailedBoundary extends AppErrorBoundary { state = { failed: true }; }
+  const boundaryHtml = renderToStaticMarkup(React.createElement(FailedBoundary, null, React.createElement('p', null, 'hidden child')));
+  assert.match(boundaryHtml, /This page ran into a problem/);
+  assert.match(boundaryHtml, /Reload Twiggy/);
+  assert.doesNotMatch(boundaryHtml, /hidden child/);
 } finally {
   await vite.close();
 }

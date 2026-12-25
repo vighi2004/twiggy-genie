@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { useQuery } from '@tanstack/react-query';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Bot, Check, Clock3, LoaderCircle, RotateCcw, Send, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { Bot, Check, Clock3, LoaderCircle, Mic, MicOff, RotateCcw, Send, ShieldCheck, Sparkles, Volume2, VolumeX, X } from 'lucide-react';
 import { Button } from '../components/ui/Button.jsx';
 import { Card } from '../components/ui/Card.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { usePageTitle } from '../hooks/usePageTitle.js';
-import { aiApi } from '../services/aiApi.js';
+import { aiApi, streamConversation } from '../services/aiApi.js';
 import { commerceApi } from '../services/commerceApi.js';
 import { formatRupees } from '../utils/format.js';
 import { genieErrorMessage } from '../utils/genieErrors.js';
+import { isPersonalizationEnabled } from '../utils/personalization.js';
+import { claimAutoReadResponse, createSpeechRecognition, isSpeechRecognitionSupported, isSpeechSynthesisSupported, startSpeechOutput } from '../utils/voice.js';
 
 const starters = ['Find a veg dinner under ₹500', 'Mujhe Jain-friendly dinner suggest karo', 'Show my cart and help me check out'];
 const staleCodes = new Set(['CONFIRMATION_EXPIRED', 'CONFIRMATION_STALE', 'CONFIRMATION_CONSUMED', 'CONFIRMATION_REPLAYED', 'INVALID_APPROVAL']);
@@ -21,6 +23,7 @@ const errorText = genieErrorMessage;
 export default function GeniePage() {
   usePageTitle('Genie AI');
   const { token, user } = useAuth();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const userId = user?._id || user?.id;
   const cartQuery = useQuery({ queryKey: ['cart', userId], queryFn: () => commerceApi.checkout.getCart(token), enabled: Boolean(token && userId) });
@@ -34,9 +37,36 @@ export default function GeniePage() {
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [activity, setActivity] = useState([]);
+  const [voiceLanguage, setVoiceLanguage] = useState('en-IN');
+  const [recording, setRecording] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
+  const [speakingMessage, setSpeakingMessage] = useState(null);
+  const [autoReadReplies, setAutoReadReplies] = useState(true);
+  const [speechMuted, setSpeechMuted] = useState(false);
+  const autoReadRepliesRef = useRef(true);
+  const speechMutedRef = useRef(false);
   const bottomRef = useRef(null);
   const busyRef = useRef(false);
+  const streamRequestRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const recognitionGenerationRef = useRef(0);
+  const voiceDraftRef = useRef(false);
+  const speechControllerRef = useRef(null);
+  const speechGenerationRef = useRef(0);
+  const autoReadRequestIdsRef = useRef(new Set());
+  const voiceInputSupported = isSpeechRecognitionSupported();
+  const voiceOutputSupported = isSpeechSynthesisSupported();
+  useEffect(() => {
+    const requestedMessage = new URLSearchParams(location.search).get('message');
+    if (requestedMessage && requestedMessage.length <= 4000) setDraft(requestedMessage);
+  }, [location.search]);
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, busy, pending, pendingCancellation]);
+  useEffect(() => () => {
+    recognitionRef.current?.abort?.();
+    speechGenerationRef.current += 1;
+    speechControllerRef.current?.stop();
+  }, []);
   const restaurantIds = Array.isArray(catalog.selected_restaurant_ids) ? catalog.selected_restaurant_ids : [];
   const dishIds = Array.isArray(catalog.selected_dish_ids) ? catalog.selected_dish_ids : [];
   const restaurantKey = restaurantIds.join(',');
@@ -61,8 +91,81 @@ export default function GeniePage() {
   const syncCommerce = async (result = {}) => {
     if (result.cart && typeof result.cart === 'object') setCart(result.cart);
     await queryClient.invalidateQueries({ queryKey: ['cart', userId] });
+    if (result.order) await queryClient.invalidateQueries({ queryKey: ['order-preferences', userId] });
     if (result.order || result.cancellation || result.tracking || result.status === 'cancelled' || result.status === 'placed') {
       await queryClient.invalidateQueries({ queryKey: ['orders', userId] });
+    }
+  };
+  const stopRecording = () => {
+    try { recognitionRef.current?.stop(); }
+    catch { setRecording(false); recognitionRef.current = null; }
+  };
+  const startRecording = () => {
+    if (!voiceInputSupported || recognitionRef.current || busyRef.current || pending || pendingCancellation) return;
+    stopSpeaking();
+    setVoiceError('');
+    const generation = ++recognitionGenerationRef.current;
+    let recognition;
+    recognition = createSpeechRecognition(globalThis, {
+      language: voiceLanguage,
+      isCurrent: () => recognitionRef.current === recognition && recognitionGenerationRef.current === generation,
+      onStart: () => setRecording(true),
+      onEnd: () => {
+        if (recognitionRef.current === recognition) recognitionRef.current = null;
+        setRecording(false);
+      },
+      onError: (message) => {
+        setVoiceError(message);
+        setRecording(false);
+        if (recognitionRef.current === recognition) {
+          recognitionGenerationRef.current += 1;
+          recognitionRef.current = null;
+        }
+      },
+      onNoResult: () => setVoiceError('No final transcript was received. Check the selected speech language or try again.'),
+      onTranscript: (transcript) => setDraft((current) => {
+        voiceDraftRef.current = true;
+        const separator = current && !/\s$/.test(current) ? ' ' : '';
+        return `${current}${separator}${transcript}`.slice(0, 4000);
+      }),
+    });
+    if (!recognition) { setVoiceError('Voice input is not supported in this browser. You can type your message.'); return; }
+    recognitionRef.current = recognition;
+    try { recognition.start(); setRecording(true); }
+    catch { recognitionRef.current = null; setRecording(false); setVoiceError('The microphone could not start. Check browser permission or type your message.'); }
+  };
+  const stopSpeaking = () => {
+    speechGenerationRef.current += 1;
+    speechControllerRef.current?.stop();
+    speechControllerRef.current = null;
+    setSpeakingMessage(null);
+  };
+  const playSpeech = (text, messageId) => {
+    if (speechMutedRef.current) return;
+    speechGenerationRef.current += 1;
+    const generation = speechGenerationRef.current;
+    speechControllerRef.current?.stop();
+    speechControllerRef.current = null;
+    setSpeakingMessage(null);
+    setVoiceError('');
+    const controller = startSpeechOutput(text, {
+      language: voiceLanguage,
+      onEnd: () => { if (speechGenerationRef.current === generation) { speechControllerRef.current = null; setSpeakingMessage(null); } },
+      onError: (message) => { if (speechGenerationRef.current === generation) { speechControllerRef.current = null; setSpeakingMessage(null); setVoiceError(message); } },
+    });
+    if (!controller.supported) { setVoiceError('Voice playback is not supported in this browser.'); return; }
+    speechControllerRef.current = controller;
+    setSpeakingMessage(messageId);
+  };
+  const readAloud = (text, messageId) => {
+    if (speakingMessage === messageId) { stopSpeaking(); return; }
+    playSpeech(text, messageId);
+  };
+  const autoReadResponse = (text, requestId, wasVoice) => {
+    if (claimAutoReadResponse({ requestId, conversationId, voiceOriginated: wasVoice,
+      enabled: autoReadRepliesRef.current, muted: speechMutedRef.current,
+      response: text, seenRequestIds: autoReadRequestIdsRef.current })) {
+      playSpeech(text, `auto-${requestId}`);
     }
   };
   const appendResult = async (result, userText = null) => {
@@ -77,32 +180,70 @@ export default function GeniePage() {
   const submit = async (text = draft) => {
     const message = text.trim();
     if (!message || busyRef.current || pending || pendingCancellation) return;
+    const wasVoiceDraft = voiceDraftRef.current;
+    voiceDraftRef.current = false;
     busyRef.current = true; setBusy(true); setError(''); setDraft('');
     try {
       if (/\b(?:place (?:the |this |my |an )?order|checkout|order this|buy now|order place karo|order kar do|checkout karo)\b/i.test(message)) {
         const current = await commerceApi.checkout.getCart(token);
         if (current.cart?.items?.length) {
           const { preview } = await commerceApi.checkout.previewOrder(token);
-          setMessages((items) => [...items, { role: 'user', content: message }, { role: 'assistant', content: 'Here is the current server preview. Review it and explicitly approve to continue; nothing has been placed.' }]);
+          const reply = voiceLanguage === 'hi-IN'
+            ? 'यह सर्वर का मौजूदा ऑर्डर पूर्वावलोकन है। आगे बढ़ने के लिए इसे जाँचकर स्पष्ट रूप से मंज़ूरी दें; अभी कोई ऑर्डर नहीं दिया गया है।'
+            : 'Here is the current server preview. Review it and explicitly approve to continue; nothing has been placed.';
+          setMessages((items) => [...items, { role: 'user', content: message }, { role: 'assistant', content: reply }]);
           setCart(current.cart); setPending({ preview, confirmation_id: preview.confirmation_id, direct: true });
           await queryClient.invalidateQueries({ queryKey: ['cart', userId] });
+          autoReadResponse(reply, crypto.randomUUID(), wasVoiceDraft);
           return;
         }
       }
       if (/\b(?:latest order|most recent order|mera latest order|mera last order|latest wala order)\b/i.test(message)) {
         const { orders = [] } = await commerceApi.checkout.getOrders(token);
         const latest = [...orders].sort((a, b) => new Date(b.placed_at).getTime() - new Date(a.placed_at).getTime())[0];
-        if (!latest) { setMessages((current) => [...current, { role: 'user', content: message }, { role: 'assistant', content: 'You do not have an order yet.' }]); return; }
+        if (!latest) {
+          const reply = voiceLanguage === 'hi-IN' ? 'आपके खाते में अभी कोई ऑर्डर नहीं है।' : 'You do not have an order yet.';
+          setMessages((current) => [...current, { role: 'user', content: message }, { role: 'assistant', content: reply }]);
+          autoReadResponse(reply, crypto.randomUUID(), wasVoiceDraft);
+          return;
+        }
         const { tracking } = await commerceApi.checkout.trackOrder(token, latest.order_id);
         const deliveredAt = tracking.status_history?.find((entry) => entry.status === 'DELIVERED')?.at;
-        const when = tracking.status === 'DELIVERED' && deliveredAt ? ` Delivered at ${serverDate(deliveredAt)}.` : tracking.estimated_delivery_at ? ` Server ETA: ${serverDate(tracking.estimated_delivery_at)}.` : '';
-        setMessages((current) => [...current, { role: 'user', content: message }, { role: 'assistant', content: `Your latest order from ${tracking.restaurant.name} is ${tracking.status.replaceAll('_', ' ')}. Total ${formatRupees(tracking.total)}.${when}`, order: tracking }]);
+        const when = tracking.status === 'CANCELLED' ? ' Delivery cancelled.' : tracking.status === 'DELIVERED' && deliveredAt ? ` Delivered at ${serverDate(deliveredAt)}.` : tracking.estimated_delivery_at ? ` Server ETA: ${serverDate(tracking.estimated_delivery_at)}.` : '';
+        const whenHindi = tracking.status === 'CANCELLED' ? ' डिलीवरी रद्द कर दी गई है।' : tracking.status === 'DELIVERED' && deliveredAt ? ` डिलीवरी का समय ${serverDate(deliveredAt)}.` : tracking.estimated_delivery_at ? ` सर्वर का अनुमानित डिलीवरी समय ${serverDate(tracking.estimated_delivery_at)}.` : '';
+        const reply = voiceLanguage === 'hi-IN'
+          ? `आपका पिछला ऑर्डर ${tracking.restaurant.name} से है। स्थिति ${tracking.status.replaceAll('_', ' ')} है। कुल ${formatRupees(tracking.total)}.${whenHindi}`
+          : `Your latest order from ${tracking.restaurant.name} is ${tracking.status.replaceAll('_', ' ')}. Total ${formatRupees(tracking.total)}.${when}`;
+        setMessages((current) => [...current, { role: 'user', content: message }, { role: 'assistant', content: reply, order: tracking }]);
+        autoReadResponse(reply, crypto.randomUUID(), wasVoiceDraft);
         setConversationId(null);
         await queryClient.invalidateQueries({ queryKey: ['orders', userId] });
         return;
       }
-      const result = conversationId ? await aiApi.sendMessage(conversationId, message, token) : await aiApi.createConversation(message, token);
+      setActivity([]);
+      const resumable = streamRequestRef.current;
+      const cameFromVoice = wasVoiceDraft || Boolean(resumable?.cameFromVoice && resumable.message === message && resumable.conversationId === conversationId);
+      const requestId = resumable && resumable.message === message && resumable.conversationId === conversationId
+        ? resumable.requestId : crypto.randomUUID();
+      streamRequestRef.current = { requestId, message, conversationId, cameFromVoice };
+      const result = await streamConversation({
+        conversationId, message, token, requestId, personalizationEnabled: isPersonalizationEnabled(userId),
+        responseLanguage: voiceLanguage,
+        onEvent: (type, event) => {
+          if (type === 'request_started') setActivity([{ id: 'request', label: 'Request started', status: 'active', startedAt: performance.now() }]);
+          else if (type === 'model_processing') setActivity((items) => [...items, { id: event.event_id, label: 'Genie is processing your request', status: 'active', startedAt: performance.now() }]);
+          else if (type === 'model_completed' || type === 'model_failed') setActivity((items) => items.map((item) => item.id === event.event_id ? { ...item, ...event, status: type === 'model_completed' ? 'success' : 'failed' } : item));
+          else if (type === 'tool_started') setActivity((items) => [...items, { ...event, id: event.event_id, status: 'active', startedAt: performance.now() }]);
+          else if (type === 'tool_completed' || type === 'tool_failed') setActivity((items) => items.map((item) => item.id === event.event_id ? { ...item, ...event, status: type === 'tool_completed' ? 'success' : 'failed' } : item));
+          else if (type === 'pending_approval') setActivity((items) => [...items, { id: `approval-${items.length}`, label: 'Waiting for your approval', status: 'pending', startedAt: performance.now() }]);
+          else if (type === 'error' || type === 'structured_error') setActivity((items) => [...items, { id: `error-${items.length}`, label: event.message || 'Request failed safely', status: 'failed' }]);
+          else if (type === 'final_response') setActivity((items) => completeActiveActivities(items, event, performance.now()));
+        },
+      });
+      streamRequestRef.current = null;
       await appendResult(result, message);
+      if (result.error_code) setError(genieErrorMessage({ code: result.error_code }));
+      else autoReadResponse(result.assistant_message, requestId, cameFromVoice);
     } catch (caught) {
       const body = caught.response;
       if (body?.preview) setPending({ preview: body.preview, confirmation_id: body.preview.confirmation_id });
@@ -113,6 +254,8 @@ export default function GeniePage() {
   };
   const reset = async () => {
     if (busyRef.current) return;
+    stopRecording();
+    stopSpeaking();
     busyRef.current = true; setBusy(true); setError('');
     try { if (conversationId) await aiApi.reset(conversationId, token); setConversationId(null); setMessages([]); setCatalog({}); setCatalogDetails([]); setCart({}); setPending(null); setPendingCancellation(null); }
     catch (caught) { setError(errorText(caught)); }
@@ -163,16 +306,16 @@ export default function GeniePage() {
     <section className="min-w-0">
       <header className="mb-5 flex items-center justify-between gap-3"><div><p className="mb-1 text-xs font-bold uppercase tracking-[1.4px] text-[var(--orange)]">Your food companion</p><h1 className="text-3xl font-extrabold text-[var(--green)]">Genie AI</h1></div><Button type="button" variant="secondary" size="sm" disabled={busy} onClick={reset}><RotateCcw size={15} />New chat</Button></header>
       <Card className="overflow-hidden">
-        <div className="flex min-h-[58vh] max-h-[70vh] flex-col overflow-y-auto p-4 sm:p-6" aria-live="polite" aria-label="Conversation messages">
+      <div className="flex min-h-[58vh] max-h-[70vh] flex-col overflow-y-auto p-4 sm:p-6" aria-live="polite" aria-label="Conversation messages">
           {!messages.length && <div className="m-auto max-w-lg py-8 text-center"><span className="mx-auto grid size-14 place-items-center rounded-2xl bg-[var(--green-soft)] text-[var(--green)]"><Sparkles size={25} /></span><h2 className="mt-4 text-xl font-extrabold text-[var(--green)]">What sounds good?</h2><p className="mt-2 text-sm text-[var(--ink-muted)]">Chat in English or Hinglish. Genie checks your saved food restrictions and current menu.</p><div className="mt-5 flex flex-wrap justify-center gap-2">{starters.map((item) => <button key={item} type="button" disabled={busy} onClick={() => submit(item)} className="rounded-full border border-[var(--line)] bg-white px-3 py-2 text-left text-xs font-semibold text-[var(--green)] hover:border-[var(--orange)] disabled:opacity-50">{item}</button>)}</div></div>}
-          <div className="space-y-4">{messages.map((message, index) => <Message key={`${index}-${message.role}`} message={message} />)}</div>
-          {busy && <div className="mt-4 flex items-center gap-2 text-sm text-[var(--ink-muted)]" role="status"><LoaderCircle className="animate-spin" size={16} />Genie is thinking…</div>}
+          <div className="space-y-4">{messages.map((message, index) => <Message key={`${index}-${message.role}`} message={message} messageId={`${index}-${message.role}`} speaking={speakingMessage === `${index}-${message.role}`} speechSupported={voiceOutputSupported} speechMuted={speechMuted} onReadAloud={readAloud} />)}</div>
+          {(busy || activity.length > 0) && <LiveActivity items={activity} busy={busy} />}
           {pending && <PreviewApproval pending={pending} busy={busy} onApprove={() => decideApproval('approve')} onReject={() => decideApproval('reject')} />}
           {pendingCancellation && <Card className="mt-4 border-[#efc0a9] bg-[#fff8f2] p-4"><h3 className="font-bold text-[var(--green)]">Confirm cancellation</h3><p className="mt-2 text-sm">Order <span className="font-mono">{pendingCancellation.order_id}</span>{pendingCancellation.order?.restaurant?.name ? ` · ${pendingCancellation.order.restaurant.name}` : ''}</p><p className="mt-1 text-xs text-[var(--ink-muted)]">This will use the authenticated cancellation workflow.</p><div className="mt-3 flex gap-2"><Button type="button" variant="accent" disabled={busy} onClick={() => decideCancellation('approve')}><Check size={15} />Confirm cancellation</Button><Button type="button" variant="secondary" disabled={busy} onClick={() => decideCancellation('reject')}><X size={15} />Keep order</Button></div></Card>}
           <div ref={bottomRef} />
         </div>
         {error && <div className="mx-4 mb-3 rounded-xl border border-[#e9b9a8] bg-[#fff4ef] p-3 text-sm text-[#88422d]" role="alert">{error}</div>}
-        <form className="border-t border-[var(--line)] bg-white/60 p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); submit(); }}><label htmlFor="genie-message" className="sr-only">Message Genie</label><div className="flex items-end gap-2"><textarea id="genie-message" rows="1" maxLength="4000" value={draft} disabled={busy || Boolean(pending || pendingCancellation)} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } }} placeholder="Ask in English or Hinglish…" className="max-h-36 min-h-12 flex-1 resize-y rounded-2xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 text-sm text-[var(--green)] placeholder:text-[var(--ink-muted)]"/><Button type="submit" aria-label="Send message" disabled={busy || !draft.trim() || Boolean(pending || pendingCancellation)} className="size-12 shrink-0 rounded-2xl p-0"><Send size={18}/></Button></div><p className="mt-2 px-1 text-[10px] text-[var(--ink-muted)]">Enter to send · Shift+Enter for a new line</p></form>
+        <form className="border-t border-[var(--line)] bg-white/60 p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); submit(); }}><label htmlFor="genie-message" className="sr-only">Message Genie</label><div className="flex items-end gap-2"><textarea id="genie-message" rows="1" maxLength="4000" value={draft} disabled={busy || Boolean(pending || pendingCancellation)} onChange={(event) => { voiceDraftRef.current = false; setDraft(event.target.value); }} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } }} placeholder="Ask in English or Hinglish…" className="max-h-36 min-h-12 flex-1 resize-y rounded-2xl border border-[var(--line)] bg-[var(--paper)] px-4 py-3 text-sm text-[var(--green)] placeholder:text-[var(--ink-muted)]"/><Button type="submit" aria-label="Send message" disabled={busy || !draft.trim() || Boolean(pending || pendingCancellation)} className="size-12 shrink-0 rounded-2xl p-0"><Send size={18}/></Button></div><div className="mt-2 flex flex-wrap items-center gap-2"><label htmlFor="voice-language" className="sr-only">Speech language</label><select id="voice-language" value={voiceLanguage} onChange={(event) => { if (recognitionRef.current) { recognitionGenerationRef.current += 1; const oldRecognition = recognitionRef.current; recognitionRef.current = null; oldRecognition.abort?.(); setRecording(false); } setVoiceLanguage(event.target.value); }} className="min-h-9 rounded-full border border-[var(--line)] bg-white px-3 text-xs text-[var(--green)]"><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option></select><Button type="button" variant="secondary" size="sm" disabled={!voiceInputSupported || busy || Boolean(pending || pendingCancellation)} aria-label={recording ? 'Stop recording' : 'Start voice input'} title={!voiceInputSupported ? 'Voice input is not supported in this browser' : undefined} onClick={recording ? stopRecording : startRecording}>{recording ? <><MicOff size={14}/>Stop recording</> : <><Mic size={14}/>Speak</>}</Button><Button type="button" variant="secondary" size="sm" aria-pressed={autoReadReplies} onClick={() => { const next = !autoReadRepliesRef.current; autoReadRepliesRef.current = next; setAutoReadReplies(next); }}>{autoReadReplies ? 'Auto read: on' : 'Auto read: off'}</Button><Button type="button" variant="secondary" size="sm" aria-pressed={speechMuted} onClick={() => { const next = !speechMutedRef.current; if (next) stopSpeaking(); speechMutedRef.current = next; setSpeechMuted(next); }}>{speechMuted ? <><Volume2 size={14}/>Unmute speech</> : <><VolumeX size={14}/>Mute speech</>}</Button>{recording && <span className="text-xs text-[var(--orange)]" role="status">Listening… Your speech will stay in the draft until you send it.</span>}</div>{!voiceInputSupported && <p className="mt-2 text-xs text-[var(--ink-muted)]">Voice input is unavailable in this browser. Type your message as usual.</p>}{!voiceOutputSupported && <p className="mt-1 text-xs text-[var(--ink-muted)]">Voice playback is unavailable in this browser; Genie responses remain readable.</p>}{voiceError && <p className="mt-2 text-xs text-[#873e2c]" role="alert">{voiceError}</p>}<p className="mt-2 px-1 text-[10px] text-[var(--ink-muted)]">Enter to send · Shift+Enter for a new line. Speech recognition fills this editable draft; it never sends automatically.</p></form>
       </Card>
     </section>
     <aside className="space-y-4"><Card className="p-4"><h2 className="flex items-center gap-2 font-extrabold text-[var(--green)]"><Bot size={17}/>Current cart</h2>{cartQuery.isPending ? <p className="mt-2 text-sm text-[var(--ink-muted)]" role="status">Loading your current cart…</p> : cartQuery.isError ? <div className="mt-2 text-sm text-[#873e2c]" role="alert"><p>{cartQuery.error.message}</p><button type="button" className="mt-2 font-bold underline" onClick={() => cartQuery.refetch()}>Retry cart</button></div> : cartQuery.data?.cart?.items?.length ? <><p className="mt-2 text-xs text-[var(--ink-muted)]">{cartQuery.data.cart.restaurant?.name || 'Restaurant'}</p><div className="mt-3 space-y-2">{cartQuery.data.cart.items.map((item) => <div key={item.dish_id} className="flex justify-between gap-2 text-xs"><span>{item.quantity} × {item.name} <small className="text-[var(--ink-muted)]">({item.dish_id})</small></span><strong>{formatRupees(item.line_total ?? item.unit_price * item.quantity)}</strong></div>)}</div><div className="mt-3 flex justify-between border-t border-[var(--line)] pt-3 text-sm font-bold"><span>Total</span><span>{formatRupees(cartQuery.data.cart.total)}</span></div>{cartQuery.data.cart.eta_minutes != null && <p className="mt-2 flex items-center gap-1 text-xs text-[var(--ink-muted)]"><Clock3 size={13}/>ETA {cartQuery.data.cart.eta_minutes} min</p>}</> : <p className="mt-2 text-sm text-[var(--ink-muted)]">Your authenticated cart is empty.</p>}</Card>
@@ -182,9 +325,40 @@ export default function GeniePage() {
   </div>;
 }
 
-export function Message({ message }) {
+export function LiveActivity({ items, busy }) {
+  if (!items.length && !busy) return null;
+  return <section className="mt-4 rounded-xl border border-[var(--line)] bg-white/80 p-3" aria-label="Genie live activity" aria-live="polite">
+    <h2 className="mb-2 text-xs font-bold uppercase tracking-wide text-[var(--ink-muted)]">Live activity</h2>
+    <ol className="space-y-2">{items.map((item) => <ActivityRow key={item.id} item={item} busy={busy} />)}</ol>
+  </section>;
+}
+
+export function completeActiveActivities(items, event, endedAt = performance.now()) {
+  const succeeded = event?.result?.status !== 'error';
+  return items.map((item) => item.status !== 'active' ? item : {
+    ...item,
+    status: succeeded ? 'success' : 'failed',
+    duration_ms: item.startedAt == null ? item.duration_ms : Math.max(0, Math.round(endedAt - item.startedAt)),
+  });
+}
+
+function ActivityRow({ item, busy }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!item.startedAt || item.status === 'success' || item.status === 'failed') return undefined;
+    const update = () => setElapsed(Math.max(0, Math.round(performance.now() - item.startedAt)));
+    update();
+    const timer = setInterval(update, 100);
+    return () => clearInterval(timer);
+  }, [item.startedAt, item.status]);
+  const duration = item.duration_ms ?? elapsed;
+  const icon = item.status === 'failed' ? <X size={14} className="text-[#a3432d]" /> : item.status === 'success' ? <Check size={14} className="text-[var(--green)]" /> : item.status === 'pending' ? <ShieldCheck size={14} /> : <LoaderCircle size={14} className="animate-spin" />;
+  return <li className="flex min-w-0 items-center gap-2 text-xs text-[var(--green)]">{icon}<span className="min-w-0 flex-1 truncate">{item.label}</span>{item.status === 'failed' ? <span className="text-[#a3432d]">Failed</span> : item.status === 'pending' ? <span>Waiting</span> : <span className="tabular-nums text-[var(--ink-muted)]">{(duration / 1000).toFixed(1)}s</span>}</li>;
+}
+
+export function Message({ message, messageId, speaking = false, speechSupported = true, speechMuted = false, onReadAloud }) {
   const user = message.role === 'user';
-  return <div className={`flex gap-2.5 ${user ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[88%] overflow-x-auto rounded-2xl px-4 py-3 text-sm leading-6 ${user ? 'bg-[var(--green)] text-white' : 'bg-[var(--green-soft)] text-[var(--green)]'}`}><div className="mb-1 text-[10px] font-bold uppercase tracking-wide opacity-70">{user ? 'You' : 'Genie'}</div><SafeMarkdown text={message.content}/>{message.order && <OrderSuccess order={message.order}/>}</div></div>;
+  return <div className={`flex gap-2.5 ${user ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[88%] overflow-x-auto rounded-2xl px-4 py-3 text-sm leading-6 ${user ? 'bg-[var(--green)] text-white' : 'bg-[var(--green-soft)] text-[var(--green)]'}`}><div className="mb-1 text-[10px] font-bold uppercase tracking-wide opacity-70">{user ? 'You' : 'Genie'}</div><SafeMarkdown text={message.content}/>{message.order && <OrderSuccess order={message.order}/>} {!user && <Button type="button" variant="ghost" size="sm" disabled={!speechSupported || speechMuted} title={!speechSupported ? 'Voice playback is not supported in this browser' : speechMuted ? 'Unmute speech to read this response' : undefined} aria-label={speaking ? 'Stop reading response' : 'Read response aloud'} onClick={() => onReadAloud?.(message.content, messageId)} className="mt-2 min-h-8 px-2 text-xs">{speaking ? <><VolumeX size={14}/>Stop reading</> : <><Volume2 size={14}/>Read aloud</>}</Button>}</div></div>;
 }
 
 export function SafeMarkdown({ text }) {

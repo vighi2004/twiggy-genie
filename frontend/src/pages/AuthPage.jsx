@@ -5,6 +5,7 @@ import { Button } from '../components/ui/Button.jsx';
 import { Card } from '../components/ui/Card.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { usePageTitle } from '../hooks/usePageTitle.js';
+import { getAuthDestination, withAuthDestination } from '../utils/authReturnTo.js';
 
 const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', 'Pune'];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -27,9 +28,10 @@ function AuthPage({ mode }) {
   const [serverError, setServerError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const destination = getAuthDestination(location);
   usePageTitle(isSignup ? 'Create account' : 'Sign in');
 
-  if (isAuthenticated) return <Navigate to="/" replace />;
+  if (isAuthenticated) return <Navigate to={destination} replace />;
 
   const update = (event) => {
     const { name, value } = event.target;
@@ -58,8 +60,7 @@ function AuthPage({ mode }) {
       const credentials = { email: form.email.trim(), password: form.password };
       if (isSignup) await signUp({ name: form.name.trim(), ...credentials, dietaryPreference: 'veg', allergens: [], city: form.city, defaultBudget: 500 });
       else await signIn(credentials);
-      const destination = location.state?.from;
-      navigate(typeof destination === 'string' && destination.startsWith('/') && !destination.startsWith('//') ? destination : '/', { replace: true });
+      navigate(destination, { replace: true });
     } catch (error) {
       setServerError(error.message || 'We couldn’t complete that request. Please try again.');
     } finally {
@@ -88,7 +89,7 @@ function AuthPage({ mode }) {
         {isSignup && <Card className="flex items-start gap-3 border-transparent bg-[var(--green-soft)] p-3.5"><Leaf className="mt-0.5 shrink-0 text-[var(--green)]" size={16} /><p className="text-xs leading-5 text-[var(--green)]">We’ll start with vegetarian preferences. You can update your food choices later.</p></Card>}
         <Button type="submit" size="lg" disabled={submitting} className="mt-1 w-full rounded-xl">{submitting ? <><span className="size-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />{isSignup ? 'Creating your account…' : 'Signing you in…'}</> : <>{isSignup ? 'Create account' : 'Sign in'} <ArrowRight size={17} /></>}</Button>
       </form>
-      <p className="mt-5 text-center text-sm text-[var(--ink-muted)]">{isSignup ? 'Already have an account?' : 'New to Twiggy?'} <Link to={isSignup ? '/login' : '/signup'} className="font-bold text-[var(--green)] underline decoration-[var(--orange)] decoration-2 underline-offset-4">{isSignup ? 'Sign in' : 'Create an account'}</Link></p>
+      <p className="mt-5 text-center text-sm text-[var(--ink-muted)]">{isSignup ? 'Already have an account?' : 'New to Twiggy?'} <Link to={withAuthDestination(isSignup ? '/login' : '/signup', destination)} className="font-bold text-[var(--green)] underline decoration-[var(--orange)] decoration-2 underline-offset-4">{isSignup ? 'Sign in' : 'Create an account'}</Link></p>
       <p className="mt-6 text-center text-[11px] leading-5 text-[var(--ink-muted)]">Your account helps keep your preferences and orders connected to you.</p>
     </section>
   </div>;
