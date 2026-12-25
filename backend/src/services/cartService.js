@@ -20,7 +20,8 @@ function checkDish(dish, profile) {
   if (profile.diet === 'veg' && dish.veg_type !== 'veg') fail(409, 'DIET_VIOLATION', 'Dish does not meet the user’s vegetarian restriction.');
   if (profile.diet === 'jain' && (dish.veg_type !== 'veg' || dish.jain_friendly !== true)) fail(409, 'DIET_VIOLATION', 'Dish is not verified as Jain-friendly.');
   if (profile.diet === 'eggetarian' && !['veg', 'egg'].includes(dish.veg_type)) fail(409, 'DIET_VIOLATION', 'Dish does not meet the user’s eggetarian restriction.');
-  const allergens = new Set(dish.allergens ?? []);
+  if (!Array.isArray(dish.allergens)) fail(409, 'ALLERGEN_DATA_UNAVAILABLE', 'Dish allergen information is incomplete.');
+  const allergens = new Set(dish.allergens);
   if (profile.allergens.some((allergen) => allergens.has(allergen))) fail(409, 'ALLERGEN_VIOLATION', 'Dish contains an allergen on the user’s profile.');
 }
 

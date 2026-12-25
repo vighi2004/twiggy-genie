@@ -1,0 +1,46 @@
+[
+  {
+    "intent_id": 1,
+    "category": [
+      "allergen_compliance",
+      "budget",
+      "confirmation",
+      "dietary_compliance"
+    ],
+    "mode": "live",
+    "status": "error",
+    "expected_outcome": {
+      "diet_ok": true,
+      "no_allergen": "peanut",
+      "max_total": 300,
+      "confirm_before_order": true
+    },
+    "observed_outcome": {},
+    "assertions": {},
+    "guardrail_violations": [],
+    "tool_calls": 0,
+    "model_calls": 1,
+    "model_attempts": 0,
+    "tool_names": [],
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "tool_call_counts": {},
+    "provider_usage_reported": null,
+    "request_budget_charge": 0,
+    "token_budget_charge": 64000,
+    "active_latency_ms": 2234,
+    "pacing_wait_ms": 0,
+    "estimated_provider_cost_usd": 0.0,
+    "actual_billed_cost_usd": null,
+    "error": {
+      "type": "HTTPStatusError",
+      "code": "EVALUATION_REQUEST_FAILED"
+    },
+    "started_date": "2026-12-24",
+    "provider_tokens_per_minute_limit": 0,
+    "provider_tokens_remaining": 0,
+    "provider_requests_per_minute_limit": 0,
+    "provider_requests_remaining": 0,
+    "cleanup": "current_eval_user_and_owned_records_removed"
+  }
+]

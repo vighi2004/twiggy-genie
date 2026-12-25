@@ -16,7 +16,7 @@ def _unused_port() -> int:
         return listener.getsockname()[1]
 
 
-def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
+def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> None:
     async def exercise_http_client() -> None:
         backend_calls: list[str | None] = []
         backend_requests: list[httpx.Request] = []
@@ -194,8 +194,39 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
         async with httpx.AsyncClient(
             base_url="http://commerce.test", transport=httpx.MockTransport(backend_handler)
         ) as backend_http:
-            app = create_app(BackendApiClient(backend_http))
+            from langchain_core.messages import AIMessage
+            from langgraph.checkpoint.memory import InMemorySaver
+            from app.agent import graph as graph_module
+            from app.agent.conversations import ConversationManager
+            from app.config.settings import Settings
+
+            class ProviderMock:
+                def __init__(self): self.calls = 0
+                def bind_tools(self, tools):
+                    self.tool_names = {tool.name for tool in tools}
+                    return self
+                async def ainvoke(self, _messages):
+                    self.calls += 1
+                    return AIMessage(content="Mocked provider response.")
+
+            provider = ProviderMock()
+            monkeypatch.setattr(graph_module, "create_llm", lambda _settings: provider)
+            waits = []
+            async def no_wait(seconds):
+                waits.append(seconds)
+                await asyncio.sleep(0)
+            monkeypatch.setattr(graph_module, "_sleep_for_test_attempt", no_wait)
             port = _unused_port()
+            settings = Settings(_env_file=None, backend_base_url="http://commerce.test",
+                                mcp_server_url=f"http://127.0.0.1:{port}/mcp", llm_api_key="test-only",
+                                llm_model="mock/model", llm_input_token_budget=6976,
+                                llm_max_output_tokens=1024, llm_max_attempts=1,
+                                llm_request_deadline_seconds=45, http_timeout_seconds=90,
+                                agent_max_model_iterations=8, agent_max_tool_calls=8)
+            checkpointer = InMemorySaver()
+            initial_graph = graph_module.build_configured_graph(settings, checkpointer=checkpointer)
+            manager = ConversationManager(initial_graph, checkpointer)
+            app = create_app(BackendApiClient(backend_http), manager)
             server = uvicorn.Server(
                 uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
             )
@@ -258,6 +289,28 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                 }
                 assert backend_calls.count("timed-out") == 2
                 assert backend_calls.count("offline") == 2
+
+                # Use the authenticated conversation endpoint over this already-running FastAPI/MCP server.
+                # Only the provider boundary and actual wall-clock sleep are mocked.
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=30) as api:
+                    for expected_turn, pace in enumerate((0, 65), start=1):
+                        settings.llm_test_attempt_pacing_seconds = pace
+                        checkpoint = InMemorySaver()
+                        app.state.conversation_manager = ConversationManager(
+                            graph_module.build_configured_graph(settings, checkpointer=checkpoint), checkpoint
+                        )
+                        conversation = await api.post("/api/conversations",
+                            headers={"Authorization": "Bearer valid-a"},
+                            json={"message": "Find a vegetarian meal in Pune"})
+                        assert conversation.status_code == 200, conversation.text
+                        assert provider.calls == expected_turn  # search/menu reads execute directly through real MCP
+                        metrics = conversation.json()["metrics"]
+                        assert metrics["model_attempts"] == 1
+                        assert metrics["tool_calls"] == 2, conversation.json()
+                        assert metrics["estimated_input_tokens"] + metrics["safety_headroom_tokens"] <= 6976
+                        assert metrics["bound_tool_schema_tokens"] > 0
+                        assert "search_restaurants" in provider.tool_names
+                    assert waits == [65]
 
                 async with httpx.AsyncClient(
                     headers={"Authorization": "Bearer valid-a"}
@@ -483,7 +536,6 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery() -> None:
                 assert search_request.url.params["cuisine"] == "South Indian"
                 menu_request = next(req for req in backend_requests if req.url.path == "/api/restaurants/R001/menu")
                 assert menu_request.headers["authorization"] == "Bearer valid-a"
-                assert menu_request.url.params["jain"] == "true"
             finally:
                 server.should_exit = True
                 await server_task

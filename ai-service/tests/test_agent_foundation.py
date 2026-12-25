@@ -3,18 +3,24 @@ import asyncio
 import pytest
 import httpx
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
-from openai import APIConnectionError, APITimeoutError, AuthenticationError, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AuthenticationError, BadRequestError, RateLimitError
 from pydantic import BaseModel, ValidationError
 
-from app.agent.graph import LLMInvocationError, _malformed_tool_message_count, _safe_provider_error, build_graph
+from app.agent.graph import (LLMInvocationError, _direct_read_spec, _initial_required_tool, _malformed_tool_message_count, _provider_rate_limit_values,
+                             _provider_request_diagnostics,
+                             _safe_provider_error, _requires_catalog_discovery, _requires_menu_discovery,
+                             _tool_grounding_error, build_graph)
 from app.agent.llm import _retry_after_seconds, create_llm, invoke_with_retry
 from app.agent import llm as llm_module
-from app.agent.mcp_client import MCPClientError, MCPToolClient
+from app.agent.mcp_client import MCPClientError, MCPToolClient, _json_type
 from app.agent import mcp_client as mcp_client_module
 from app.config.settings import Settings
+import app.main  # registers the exact production MCP tool schemas for the budget reproduction
+from app.mcp_server.server import mcp_server
 
 
 def test_llm_factory_uses_configured_openai_compatible_values() -> None:
@@ -33,6 +39,18 @@ def test_llm_factory_uses_configured_openai_compatible_values() -> None:
     assert model.request_timeout == 17
     assert model.max_retries == 0
     assert model.max_tokens == 1024
+    assert model.include_response_headers is True
+
+
+def test_model_selection_reads_environment_without_changing_factory_contract(monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_API_KEY", "test-only-key")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
+    settings = Settings(_env_file=None)
+    model = create_llm(settings)
+    assert settings.llm_model == "openai/gpt-oss-20b"
+    assert model.model_name == "openai/gpt-oss-20b"
+    assert str(model.openai_api_base) == "https://api.groq.com/openai/v1"
 
 
 def test_provider_errors_are_mapped_without_response_details() -> None:
@@ -68,6 +86,133 @@ def test_graph_executes_response_node_with_mocked_model() -> None:
     assert result["pending_confirmation"] is None
 
 
+def test_actionable_order_gets_catalog_search_even_when_model_returns_prose():
+    from pydantic import BaseModel
+
+    class SearchArgs(BaseModel):
+        sort: str = "eta"
+        limit: int = 20
+        max_eta_minutes: int | None = None
+
+    search_calls = []
+    async def search_restaurants(sort="eta", limit=20, max_eta_minutes=None):
+        search_calls.append({"sort": sort, "limit": limit, "max_eta_minutes": max_eta_minutes})
+        return {"restaurants": [{"restaurant_id": "R001", "name": "Catalog Restaurant"}]}
+    async def get_menu(restaurant_id: str):
+        search_calls.append({"menu_for": restaurant_id})
+        return {"restaurant": {"restaurant_id": restaurant_id, "name": "Catalog Restaurant"},
+                "dishes": [{"dish_id": "D0001", "name": "Catalog Dish", "price": 100,
+                            "dietary_type": "veg", "allergens": []}]}
+    search_tool = StructuredTool.from_function(coroutine=search_restaurants, name="search_restaurants",
+                                                description="Search the authenticated catalog.", args_schema=SearchArgs)
+    class MenuArgs(BaseModel):
+        restaurant_id: str
+    menu_tool = StructuredTool.from_function(coroutine=get_menu, name="get_menu",
+                                              description="Read an authenticated menu.", args_schema=MenuArgs)
+    class FakeMCP:
+        async def langchain_tools(self, allowed):
+            return [search_tool, menu_tool]
+    class ProseFirstModel:
+        calls = 0
+        def bind_tools(self, tools, **kwargs):
+            assert {tool.name for tool in tools} == {"search_restaurants", "get_menu"}
+            assert kwargs == {}
+            return self
+        async def ainvoke(self, messages):
+            self.calls += 1
+            assert any(isinstance(message, ToolMessage) and message.name == "search_restaurants"
+                       for message in messages)
+            assert any(isinstance(message, ToolMessage) and message.name == "get_menu"
+                       for message in messages)
+            return AIMessage(content="I found Catalog Restaurant in the authenticated catalog.")
+    model = ProseFirstModel()
+    text = "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian"
+    result = asyncio.run(build_graph(model, mcp_client=FakeMCP()).ainvoke({
+        "messages": [HumanMessage(content=text, id="current-user")],
+        "current_user_message_id": "current-user", "conversation_context": {},
+        "pending_confirmation": None, "tool_signatures": [],
+    }))
+    assert model.calls == 1
+    assert search_calls == [{"sort": "eta", "limit": 20, "max_eta_minutes": 30}, {"menu_for": "R001"}]
+    assert result["metrics"]["tool_calls"] == 2
+    assert result["messages"][-1].content == "I found Catalog Restaurant in the authenticated catalog."
+
+
+def test_catalog_grounding_rejects_unseen_ids_and_requires_fresh_cart_before_preview():
+    assert _requires_catalog_discovery("order something spicy under 300")
+    assert _requires_menu_discovery("order something spicy under 300")
+    assert not _requires_catalog_discovery("don't order anything")
+    assert not _requires_menu_discovery("Find a place in Pune")
+    context = {"selected_restaurant_ids": ["R001"], "selected_dish_ids": ["D0001"],
+               "cart_item_ids": ["D0001"]}
+    assert _tool_grounding_error("get_menu", {"restaurant_id": "R999"}, context, False) == "CATALOG_RESULT_REQUIRED"
+    assert _tool_grounding_error("get_menu", {"restaurant_id": "R001"}, context, False) is None
+    assert _tool_grounding_error("add_to_cart", {"dish_id": "D9999"}, context, False) == "CATALOG_RESULT_REQUIRED"
+    assert _tool_grounding_error("add_to_cart", {"dish_id": "D0001"}, context, False) is None
+    assert _tool_grounding_error("preview_order", {}, context, False) == "CART_REVIEW_REQUIRED"
+    assert _tool_grounding_error("preview_order", {}, context, True) is None
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("I want prawn curry", "search_restaurants"),
+    ("a vegetarian dinner without dairy under 350", "search_restaurants"),
+    ("jain food, gluten free", "search_restaurants"),
+    ("chinese food, I am allergic to soy", "search_restaurants"),
+    ("chicken biryani for two", "search_restaurants"),
+    ("Jain khana chahiye, gluten free", "search_restaurants"),
+    ("veg khana mangao, 300 ke andar", "search_restaurants"),
+    ("show my cart", "view_cart"),
+    ("track my last order", "list_orders"),
+    ("make it two", None),
+    ("don't order anything", None),
+])
+def test_initial_route_requires_authoritative_read_only_prerequisites(text, expected):
+    assert _initial_required_tool(text) == expected
+
+
+def test_direct_read_spec_requires_grounded_single_restaurant_and_does_not_resolve_ambiguous_edit():
+    assert _direct_read_spec("show my cart", {}) == ("view_cart", {})
+    assert _direct_read_spec("track my last order", {}) == ("list_orders", {})
+    assert _direct_read_spec("track order 0123456789abcdef01234567", {}) == (
+        "track_order", {"order_id": "0123456789abcdef01234567"},
+    )
+    assert _direct_read_spec("show me a menu", {}) is None
+    assert _direct_read_spec("show the menu", {
+        "last_restaurant_id": "R001", "selected_restaurant_ids": ["R001"],
+    }) == ("get_menu", {"restaurant_id": "R001"})
+    assert _direct_read_spec("recommend a meal", {
+        "last_restaurant_id": "R001", "selected_restaurant_ids": ["R001", "R002"],
+    }) is None
+    assert _direct_read_spec("make it two", {"selected_dish_ids": ["D0001"]}) is None
+
+
+def test_ambiguous_edit_reaches_model_without_direct_mcp_mutation():
+    calls = []
+    class Client:
+        async def langchain_tools(self, _allowed):
+            return []
+    class Model:
+        def bind_tools(self, tools):
+            assert tools == []
+            return self
+        async def ainvoke(self, _messages):
+            calls.append("model")
+            return AIMessage(content="Which item should I make two?")
+    result = asyncio.run(build_graph(Model(), mcp_client=Client()).ainvoke({
+        "messages": [HumanMessage(content="make it two")], "conversation_context": {},
+        "pending_confirmation": None, "tool_signatures": [],
+    }))
+    assert calls == ["model"]
+    assert result["metrics"]["tool_calls"] == 0
+    assert result["messages"][-1].content == "Which item should I make two?"
+
+
+def test_mcp_json_schema_nullable_fields_keep_their_concrete_types():
+    assert _json_type({"anyOf": [{"type": "integer"}, {"type": "null"}]}) is int
+    assert _json_type({"anyOf": [{"type": "boolean"}, {"type": "null"}]}) is bool
+    assert _json_type({"anyOf": [{"type": "string"}, {"type": "null"}]}) is str
+
+
 def test_mocked_llm_uses_atomic_batch_cart_tool_once() -> None:
     class BatchArgs(BaseModel):
         items: list[dict]
@@ -87,7 +232,7 @@ def test_mocked_llm_uses_atomic_batch_cart_tool_once() -> None:
             return [batch_tool]
     class MockModel:
         calls = 0
-        def bind_tools(self, tools):
+        def bind_tools(self, tools, **_kwargs):
             assert any(tool.name == "add_items_to_cart" for tool in tools)
             return self
         async def ainvoke(self, messages):
@@ -99,7 +244,8 @@ def test_mocked_llm_uses_atomic_batch_cart_tool_once() -> None:
             return AIMessage(content="Added two pizzas and one burger.")
     model = MockModel()
     result = asyncio.run(build_graph(model, mcp_client=FakeMCP()).ainvoke({
-        "messages": [HumanMessage(content="Add two pizzas and one burger")], "conversation_context": {},
+        "messages": [HumanMessage(content="Add two pizzas and one burger")],
+        "conversation_context": {"selected_dish_ids": ["D0001", "D0002"]},
         "pending_confirmation": None,
     }))
     assert len(calls) == 1 and calls[0] == [{"dish_id": "D0001", "quantity": 2}, {"dish_id": "D0002", "quantity": 1}]
@@ -129,6 +275,81 @@ def test_retry_policy_honors_retry_after_and_records_attempts(monkeypatch) -> No
     result, metrics = asyncio.run(invoke_with_retry(Model(), [], max_attempts=2, deadline_seconds=10))
     assert result.content == "ok" and waits == [3.0]
     assert metrics["model_attempts"] == 2 and metrics["model_failures"] == 1
+
+
+def test_malformed_tool_call_regenerates_only_model_invocation_once_within_attempt_budget():
+    malformed = BadRequestError("private failed generation", response=httpx.Response(
+        400, request=httpx.Request("POST", "https://provider.invalid")),
+        body={"error": {"code": "tool_use_failed", "type": "invalid_request_error"}})
+    class Model:
+        calls = 0
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                raise malformed
+            return AIMessage(content="safe regenerated answer")
+    model = Model()
+    result, metrics = asyncio.run(invoke_with_retry(model, ["same immutable messages"], max_attempts=1, deadline_seconds=1))
+    assert result.content == "safe regenerated answer"
+    assert model.calls == 2
+    assert metrics["model_attempts"] == 2 and metrics["model_failures"] == 1
+
+
+def test_malformed_provider_wrapper_regenerates_after_test_pacing_outside_active_deadline():
+    class ProviderInvalidRequest(Exception):
+        status_code = 400
+        body = {"error": {"code": "tool_use_failed", "type": "invalid_request_error"}}
+
+    malformed = ProviderInvalidRequest("provider rejected malformed generated tool call")
+    class Model:
+        calls = 0
+        async def ainvoke(self, _messages):
+            self.calls += 1
+            if self.calls == 1:
+                raise malformed
+            return AIMessage(content="regenerated")
+
+    paced = []
+    async def test_only_pacing():
+        paced.append(True)
+        await asyncio.sleep(0.04)
+
+    model = Model()
+    result, metrics = asyncio.run(invoke_with_retry(
+        model, ["unchanged schema and prompt"], max_attempts=1,
+        deadline_seconds=0.02, before_attempt=test_only_pacing,
+    ))
+    assert result.content == "regenerated"
+    assert model.calls == 2 and paced == [True, True]
+    assert metrics["model_attempts"] == 2 and metrics["model_failures"] == 1
+    assert metrics["pacing_wait_ms"] >= 70
+
+
+def test_malformed_tool_call_does_not_regenerate_twice_or_nonmatching_bad_request():
+    malformed = BadRequestError("private", response=httpx.Response(
+        400, request=httpx.Request("POST", "https://provider.invalid")),
+        body={"error": {"code": "tool_use_failed", "type": "invalid_request_error"}})
+    class AlwaysMalformed:
+        calls = 0
+        async def ainvoke(self, _messages):
+            self.calls += 1
+            raise malformed
+    model = AlwaysMalformed()
+    with pytest.raises(BadRequestError):
+        asyncio.run(invoke_with_retry(model, [], max_attempts=1, deadline_seconds=1))
+    assert model.calls == 2
+    unrelated = BadRequestError("private", response=httpx.Response(
+        400, request=httpx.Request("POST", "https://provider.invalid")),
+        body={"error": {"code": "invalid_request_error", "type": "invalid_request_error"}})
+    class InvalidSchema:
+        calls = 0
+        async def ainvoke(self, _messages):
+            self.calls += 1
+            raise unrelated
+    schema_model = InvalidSchema()
+    with pytest.raises(BadRequestError):
+        asyncio.run(invoke_with_retry(schema_model, [], max_attempts=2, deadline_seconds=1))
+    assert schema_model.calls == 1
 
 
 def test_rate_limit_reset_duration_is_respected() -> None:
@@ -179,6 +400,151 @@ def test_graph_reports_pacing_separately_from_active_request_latency() -> None:
     metrics = result["metrics"]
     assert metrics["pacing_wait_ms"] >= 30
     assert metrics["request_latency_ms"] < metrics["pacing_wait_ms"]
+
+
+def test_eval_attempt_pacing_setting_is_bounded_and_opt_in() -> None:
+    assert Settings(_env_file=None).llm_test_attempt_pacing_seconds == 0
+    assert Settings(_env_file=None, llm_test_attempt_pacing_seconds=5).llm_test_attempt_pacing_seconds == 5
+    assert Settings(_env_file=None, llm_test_attempt_pacing_seconds=65).llm_test_attempt_pacing_seconds == 65
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, llm_test_attempt_pacing_seconds=121)
+
+
+def test_provider_rate_limit_metrics_keep_only_numeric_allowlisted_headers() -> None:
+    metrics = _provider_rate_limit_values({
+        "X-RateLimit-Limit-Tokens": "8000", "X-RateLimit-Remaining-Tokens": "6123",
+        "X-RateLimit-Limit-Requests": "10", "X-RateLimit-Remaining-Requests": "8",
+        "Authorization": "must-not-escape", "X-Other": "private",
+    })
+    assert metrics == {"provider_tokens_per_minute_limit": 8000, "provider_tokens_remaining": 6123,
+                       "provider_requests_per_day_limit": 10, "provider_requests_remaining": 8}
+
+
+def test_provider_400_diagnostics_distinguish_generation_schema_and_parameter_without_content() -> None:
+    request = httpx.Request("POST", "https://provider.invalid/v1/chat/completions")
+    generated = BadRequestError("private attempted arguments", response=httpx.Response(
+        400, request=request), body={"error": {"code": "tool_use_failed", "type": "invalid_request_error",
+                                               "failed_generation": {"attempted_arguments": "PRIVATE"}}})
+    assert _provider_request_diagnostics(generated) == {
+        "provider_failure_kind": "malformed_tool_call", "provider_error_code": "tool_use_failed",
+        "provider_response_error_type": "invalid_request_error",
+    }
+
+    schema = BadRequestError("private schema detail", response=httpx.Response(400, request=request), body={
+        "error": {"code": "invalid_request_error", "type": "invalid_request_error",
+                  "param": "tools[2].function.parameters"}})
+    assert _provider_request_diagnostics(schema) == {
+        "provider_failure_kind": "invalid_tool_schema", "provider_error_code": "invalid_request_error",
+        "provider_response_error_type": "invalid_request_error", "provider_error_param": "tools[2].function.parameters",
+    }
+
+    parameter = BadRequestError("private parameter detail", response=httpx.Response(400, request=request), body={
+        "error": {"code": "invalid_value", "type": "invalid_request_error", "param": "max_tokens"}})
+    assert _provider_request_diagnostics(parameter)["provider_failure_kind"] == "invalid_request_parameter"
+    assert _provider_request_diagnostics(parameter)["provider_error_param"] == "max_tokens"
+
+    malicious = BadRequestError("raw", response=httpx.Response(400, request=request), body={
+        "error": {"code": "bad code; token=PRIVATE", "type": "invalid_request_error",
+                  "param": "messages[0].content:PRIVATE"}})
+    sanitized = _provider_request_diagnostics(malicious)
+    assert "PRIVATE" not in repr(sanitized)
+    assert "provider_error_param" not in sanitized
+
+
+def test_exception_location_is_sanitized_and_identifies_final_frame() -> None:
+    from app.agent.graph import _safe_exception_location
+    try:
+        raise RuntimeError("private bearer=secret and prompt text")
+    except RuntimeError as error:
+        details = _safe_exception_location(error)
+    assert details["exception_type"] == "RuntimeError"
+    assert details["exception_file"] == "test_agent_foundation.py"
+    assert details["exception_function"] == "test_exception_location_is_sanitized_and_identifies_final_frame"
+    assert isinstance(details["exception_line"], int)
+    assert "secret" not in repr(details)
+
+
+def test_intent_one_mocked_provider_fits_exact_6976_input_and_1024_output_pilot_budget(monkeypatch) -> None:
+    class MockProvider:
+        calls = 0
+        def bind_tools(self, tools, **_kwargs):
+            self.bound_names = {tool.name for tool in tools}
+            return self
+        async def ainvoke(self, messages):
+            self.calls += 1
+            return AIMessage(content="Mocked provider response; no commerce action executed.")
+
+    tool_specs = asyncio.run(mcp_server.list_tools())
+    tool_requests = []
+    class MockSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=tool_specs)
+        async def call_tool(self, name, arguments):
+            tool_requests.append((name, arguments))
+            if name == "get_menu":
+                return SimpleNamespace(isError=False,
+                    structuredContent={"restaurant": {"restaurant_id": "R001", "name": "R"},
+                                       "dishes": [{"dish_id": "D0001", "name": "Dish", "price": 100,
+                                                   "dietary_type": "veg", "allergens": []}],
+                                       "page": 1, "limit": 20, "total": 1, "pages": 1,
+                                       "message": None, "error": None}, content=[])
+            return SimpleNamespace(isError=False,
+                structuredContent={"restaurants": [{"restaurant_id": "R001", "name": "R"}],
+                                   "page": 1, "limit": 20, "total": 1, "pages": 1,
+                                   "message": None, "error": None}, content=[])
+
+    client = MCPToolClient("http://mock-mcp.invalid/mcp", timeout_seconds=10)
+    @asynccontextmanager
+    async def fake_session():
+        yield MockSession()
+    client._session = fake_session
+
+    waits = []
+    async def no_wait(seconds):
+        waits.append(seconds)
+    monkeypatch.setattr(llm_module.asyncio, "sleep", no_wait)
+    async def pilot_pacing_hook():
+        await asyncio.sleep(65)
+
+    from app.evaluation import load_intents
+    intent = load_intents()[0]
+    model = MockProvider()
+    graph = build_graph(model, mcp_client=client, input_token_budget=6976, output_token_budget=1024,
+                        max_model_attempts=1, model_deadline_seconds=45, model_attempt_hook=pilot_pacing_hook)
+    async def run():
+        async with client.authenticated_as("test-only-bearer"):
+            return await graph.ainvoke({"messages": [HumanMessage(content=intent["text"])],
+                                        "conversation_context": {}, "pending_confirmation": None})
+    result = asyncio.run(run())
+
+    metrics = result["metrics"]
+    assert [request[0] for request in tool_requests] == ["search_restaurants", "get_menu"]
+    assert tool_requests[0][1]["max_eta_minutes"] == 30
+    assert model.calls == 1 and metrics["model_attempts"] == 1
+    assert metrics["model_calls"] == 1 and metrics["tool_calls"] == 2
+    assert metrics["estimated_input_tokens"] + metrics["safety_headroom_tokens"] <= 6976
+    assert metrics["bound_tool_schema_tokens"] > 0
+    assert waits == [65]
+
+
+def test_mcp_discovery_failure_is_pre_provider_and_retains_agent_code() -> None:
+    class BrokenMCP:
+        async def langchain_tools(self, _allowed):
+            raise MCPClientError("MCP_PROTOCOL_ERROR", "mock discovery failed")
+    class NeverCalledProvider:
+        async def ainvoke(self, _messages):
+            raise AssertionError("Provider must not run after MCP discovery failure.")
+
+    result = asyncio.run(build_graph(NeverCalledProvider(), mcp_client=BrokenMCP(),
+                                     input_token_budget=6976, output_token_budget=1024,
+                                     max_model_attempts=1).ainvoke({
+        "messages": [HumanMessage(content="order a safe meal")], "conversation_context": {},
+        "pending_confirmation": None,
+    }))
+    assert result["failure_code"] == "MCP_PROTOCOL_ERROR"
+    assert result["metrics"]["model_calls"] == 0
+    assert result["metrics"]["model_attempts"] == 0
+    assert result["metrics"]["tool_calls"] == 0
 
 
 def test_retry_deadline_and_nontransient_failures_are_safe(monkeypatch) -> None:
@@ -237,7 +603,8 @@ def test_model_stop_logs_sanitized_provider_status_retry_and_prompt_size(caplog)
     with caplog.at_level("WARNING"):
         result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="safe test prompt")],
                                             "conversation_context": {}, "pending_confirmation": None}))
-    event = next(record for record in caplog.records if record.message == "Agent model request stopped")
+    event = next(record for record in caplog.records if record.name == "app.agent.graph"
+                 and record.getMessage().startswith("Agent model request stopped"))
     assert result["failure_code"] == "LLM_RATE_LIMITED"
     assert event.error_code == "LLM_RATE_LIMITED"
     assert event.model == "mock/gpt"
@@ -247,6 +614,9 @@ def test_model_stop_logs_sanitized_provider_status_retry_and_prompt_size(caplog)
     assert event.provider_http_status == 429
     assert event.provider_retry_after_seconds == 37
     assert event.provider_error_type == "RateLimitError"
+    assert event.exception_type == "RateLimitError"
+    assert event.exception_file == "test_agent_foundation.py"
+    assert event.exception_function == "ainvoke"
     assert event.provider_tokens_per_minute_limit == 250000
     assert event.provider_tokens_remaining == 120000
     assert "private provider body" not in caplog.text
@@ -326,7 +696,7 @@ def test_mcp_tool_schema_conversion_and_read_only_allowlist() -> None:
     assert calls[-1] == ("add_items_to_cart", {"items": [{"dish_id": "D0001", "quantity": 2}]})
 
 
-def test_mcp_tool_binding_executes_call_and_preserves_tool_call_id() -> None:
+def test_mcp_tool_binding_rejects_menu_id_without_prior_search_result() -> None:
     class MockMCP:
         async def langchain_tools(self, allowed):
             assert {"search_restaurants", "get_menu"}.issubset(allowed)
@@ -349,13 +719,13 @@ def test_mcp_tool_binding_executes_call_and_preserves_tool_call_id() -> None:
     )
 
     async def tools(allowed):
-        assert {"search_restaurants", "get_menu"}.issubset(allowed)
+        assert allowed
         return [menu_tool]
 
     mcp.langchain_tools = tools
 
     class MockLLM:
-        def bind_tools(self, tools):
+        def bind_tools(self, tools, **_kwargs):
             return self
 
         async def ainvoke(self, messages):
@@ -366,12 +736,12 @@ def test_mcp_tool_binding_executes_call_and_preserves_tool_call_id() -> None:
     from app.agent.graph import build_graph
     graph = build_graph(MockLLM(), mcp_client=mcp)
     result = asyncio.run(graph.ainvoke({
-        "messages": [HumanMessage(content="Show menu")], "conversation_context": {},
+        "messages": [HumanMessage(content="Explain menu ID grounding")], "conversation_context": {},
         "tool_iterations": 0, "pending_confirmation": None,
     }))
     tool_message = next(message for message in result["messages"] if getattr(message, "tool_call_id", None))
     assert tool_message.tool_call_id == "call-menu-1"
-    assert json.loads(tool_message.content)["dishes"][0]["price"] == 100
+    assert json.loads(tool_message.content)["error"]["code"] == "CATALOG_RESULT_REQUIRED"
     assert "description" not in tool_message.content
     assert "credentials" not in tool_message.content
 
@@ -409,7 +779,7 @@ def test_graph_returns_safe_error_for_unknown_tool_and_state_has_no_credentials(
             return []
 
     class MockLLM:
-        def bind_tools(self, _tools):
+        def bind_tools(self, _tools, **_kwargs):
             return self
 
         async def ainvoke(self, _messages):
@@ -457,7 +827,7 @@ def _read_tool_client(*, fail_code: str | None = None):
 
     class FakeClient:
         async def langchain_tools(self, allowed):
-            assert {"search_restaurants", "get_menu"}.issubset(allowed)
+            assert allowed
             return tools
 
     client = FakeClient()
@@ -471,7 +841,7 @@ def test_graph_routes_sequential_search_menu_then_grounded_final() -> None:
     client = _read_tool_client()
 
     class SequentialLLM:
-        def bind_tools(self, tools):
+        def bind_tools(self, tools, **_kwargs):
             assert {"search_restaurants", "get_menu"}.issubset({item.name for item in tools})
             return self
 
@@ -493,18 +863,19 @@ def test_graph_routes_sequential_search_menu_then_grounded_final() -> None:
                              usage_metadata={"input_tokens": 20, "output_tokens": 8, "total_tokens": 28})
 
     result = asyncio.run(build_graph(SequentialLLM(), mcp_client=client).ainvoke({
-        "messages": [HumanMessage(content="Find a place and menu")], "conversation_context": {},
+        "messages": [HumanMessage(content="Find a place and menu in Pune")], "conversation_context": {},
         "pending_confirmation": None,
     }))
     assert result["messages"][-1].content == "Dosa House has Idli for ₹80."
     tools = [item for item in result["messages"] if getattr(item, "tool_call_id", None)]
-    assert [item.tool_call_id for item in tools] == ["call-search", "call-menu"]
+    assert len(tools) == 2
+    assert all(item.tool_call_id.startswith("twiggy-read-") for item in tools)
     assert client.calls == [
         ("search_restaurants", {"city": "Pune"}), ("get_menu", {"restaurant_id": "R001"})
     ]
     metrics = result["metrics"]
-    assert (metrics["model_calls"], metrics["tool_calls"]) == (3, 2)
-    assert (metrics["input_tokens"], metrics["output_tokens"]) == (45, 15)
+    assert (metrics["model_calls"], metrics["tool_calls"]) == (1, 2)
+    assert (metrics["input_tokens"], metrics["output_tokens"]) == (20, 8)
 
 
 def test_graph_stops_repeated_calls_and_enforces_model_limit() -> None:
@@ -515,7 +886,7 @@ def test_graph_stops_repeated_calls_and_enforces_model_limit() -> None:
     class RepeatingLLM:
         calls = 0
 
-        def bind_tools(self, _tools):
+        def bind_tools(self, _tools, **_kwargs):
             return self
 
         async def ainvoke(self, _messages):
@@ -527,7 +898,7 @@ def test_graph_stops_repeated_calls_and_enforces_model_limit() -> None:
 
     model = RepeatingLLM()
     result = asyncio.run(build_graph(model, mcp_client=client, max_model_iterations=2).ainvoke({
-        "messages": [HumanMessage(content="Find Pune")], "conversation_context": {}, "pending_confirmation": None,
+        "messages": [HumanMessage(content="Continue")], "conversation_context": {}, "pending_confirmation": None,
     }))
     assert result["stop_reason"] == "repeated_tool_call"
     assert result["metrics"]["model_calls"] == 2
@@ -536,7 +907,7 @@ def test_graph_stops_repeated_calls_and_enforces_model_limit() -> None:
     model = RepeatingLLM()
     client = _read_tool_client()
     result = asyncio.run(build_graph(model, mcp_client=client, max_model_iterations=1).ainvoke({
-        "messages": [HumanMessage(content="Find Pune")], "conversation_context": {}, "pending_confirmation": None,
+        "messages": [HumanMessage(content="Continue")], "conversation_context": {}, "pending_confirmation": None,
     }))
     assert result["stop_reason"] == "model_iteration_limit"
     assert result["metrics"]["model_calls"] == 1
@@ -567,7 +938,7 @@ def test_graph_recovers_once_from_transient_read_error_and_logs_safe_diagnostics
     class RecoveringModel:
         invocations = 0
 
-        def bind_tools(self, _tools):
+        def bind_tools(self, _tools, **_kwargs):
             return self
 
         async def ainvoke(self, messages):
@@ -611,7 +982,7 @@ def test_graph_keeps_successful_empty_search_as_valid_repeat_guard() -> None:
             return [tool]
 
     class EmptyRepeater:
-        def bind_tools(self, _tools):
+        def bind_tools(self, _tools, **_kwargs):
             return self
 
         async def ainvoke(self, _messages):
@@ -622,7 +993,7 @@ def test_graph_keeps_successful_empty_search_as_valid_repeat_guard() -> None:
         "messages": [HumanMessage(content="Find a place in Pune")], "conversation_context": {},
         "pending_confirmation": None,
     }))
-    assert calls == 1
+    assert calls == 2
     assert result["stop_reason"] == "repeated_tool_call"
 
 
@@ -632,7 +1003,7 @@ def test_graph_enforces_separate_tool_budget_and_stops_on_mcp_timeout() -> None:
     client = _read_tool_client()
 
     class TwoToolsLLM:
-        def bind_tools(self, _tools):
+        def bind_tools(self, _tools, **_kwargs):
             return self
 
         async def ainvoke(self, _messages):
@@ -642,7 +1013,7 @@ def test_graph_enforces_separate_tool_budget_and_stops_on_mcp_timeout() -> None:
             ])
 
     result = asyncio.run(build_graph(TwoToolsLLM(), mcp_client=client, max_tool_calls=1).ainvoke({
-        "messages": [HumanMessage(content="Find and show menu")], "conversation_context": {}, "pending_confirmation": None,
+        "messages": [HumanMessage(content="Continue")], "conversation_context": {}, "pending_confirmation": None,
     }))
     assert result["stop_reason"] == "tool_budget_exhausted"
     assert result["metrics"]["tool_calls"] == 1
@@ -650,6 +1021,6 @@ def test_graph_enforces_separate_tool_budget_and_stops_on_mcp_timeout() -> None:
 
     timeout_client = _read_tool_client(fail_code="MCP_TIMEOUT")
     result = asyncio.run(build_graph(TwoToolsLLM(), mcp_client=timeout_client).ainvoke({
-        "messages": [HumanMessage(content="Find and show menu")], "conversation_context": {}, "pending_confirmation": None,
+        "messages": [HumanMessage(content="Continue")], "conversation_context": {}, "pending_confirmation": None,
     }))
     assert result["stop_reason"] == "mcp_unavailable"

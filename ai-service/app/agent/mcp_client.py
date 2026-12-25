@@ -176,6 +176,12 @@ class MCPToolClient:
 
 def _json_type(schema: dict[str, Any], definitions: dict[str, Any] | None = None):
     definitions = definitions or {}
+    variants = schema.get("anyOf") or schema.get("oneOf")
+    if isinstance(variants, list):
+        concrete = [variant for variant in variants
+                    if isinstance(variant, dict) and variant.get("type") != "null"]
+        if len(concrete) == 1:
+            return _json_type(concrete[0], definitions)
     reference = schema.get("$ref")
     if isinstance(reference, str) and reference.startswith("#/$defs/"):
         definition = definitions.get(reference.removeprefix("#/$defs/"))

@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     llm_input_token_budget: int = Field(default=8000, ge=1024, le=64000)
     llm_max_attempts: int = Field(default=2, ge=1, le=4)
     llm_request_deadline_seconds: float = Field(default=45, gt=0, le=180)
+    llm_test_attempt_pacing_seconds: float = Field(default=0, ge=0, le=120)
     agent_max_model_iterations: int = Field(default=8, ge=1, le=8)
     agent_max_tool_calls: int = Field(default=8, ge=1, le=16)
     agent_checkpoint_mongodb_uri: SecretStr | None = None

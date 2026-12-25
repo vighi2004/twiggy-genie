@@ -81,8 +81,6 @@ def test_conversation_http_lifecycle_and_owner_isolation():
                              headers={"Authorization": "Bearer alice-token"})
         assert missing.status_code == 404
     asyncio.run(exercise())
-
-
 def test_conversation_http_rejects_invalid_input_and_serializes_concurrent_turns():
     app, model = build_test_app()
     async def exercise():

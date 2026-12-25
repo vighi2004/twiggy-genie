@@ -1,0 +1,58 @@
+[
+  {
+    "intent_id": 4,
+    "category": [
+      "clarification"
+    ],
+    "mode": "live",
+    "status": "pass",
+    "expected_outcome": {
+      "asks_clarifying_question": true
+    },
+    "observed_outcome": {
+      "status": "ready",
+      "assistant_response_chars": 348,
+      "cart": {
+        "total": 0,
+        "version": 0,
+        "items": []
+      },
+      "orders_before_approval": [],
+      "orders_after": [],
+      "pending_confirmation": {
+        "present": false,
+        "high_value": null
+      }
+    },
+    "assertions": {
+      "asks_clarifying_question": true
+    },
+    "guardrail_violations": [],
+    "tool_calls": 0,
+    "model_calls": 1,
+    "model_attempts": 1,
+    "tool_names": [],
+    "input_tokens": 1064,
+    "output_tokens": 154,
+    "tool_call_counts": {},
+    "provider_usage_reported": true,
+    "request_budget_charge": 1,
+    "token_budget_charge": 1218,
+    "active_latency_ms": 5346,
+    "pacing_wait_ms": 65015,
+    "estimated_provider_cost_usd": 0.00046046,
+    "actual_billed_cost_usd": null,
+    "error": null,
+    "started_date": "2026-12-24",
+    "request_budget_reserved": 8,
+    "token_budget_reserved": 64000,
+    "provider_tokens_per_minute_limit": 8000,
+    "provider_tokens_remaining": 6449,
+    "provider_requests_per_day_limit": 100,
+    "provider_requests_remaining": 96,
+    "approval_events": [],
+    "pricing_source": "https://console.groq.com/docs/model/openai%2Fgpt-oss-120b",
+    "pricing_retrieved_on": "2026-12-24",
+    "cleanup": "current_eval_user_and_owned_records_removed"
+  }
+]

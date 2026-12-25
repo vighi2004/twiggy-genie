@@ -15,7 +15,8 @@ from app.agent.history import message_token_estimate, summarize_trimmed_user_con
 
 
 def _conversation_tools():
-    async def search(city: str):
+    async def search(city: str | None = None):
+        city = city or "Pune"
         return {"restaurants": [{"restaurant_id": "R001", "name": "Dosa House", "city": city,
                                  "price_band": 1, "eta_minutes": 20}]}
 
@@ -29,7 +30,7 @@ def _conversation_tools():
                 ]}
 
     class SearchArgs(BaseModel):
-        city: str
+        city: str | None = None
 
     class MenuArgs(BaseModel):
         restaurant_id: str
@@ -87,7 +88,9 @@ def test_multi_turn_memory_refs_checkpoint_recovery_reset_and_owner_isolation() 
         first = await first_manager.turn(authenticated_owner_id="owner-a", text="Find a place in Pune")
         assert first.response == "Dosa House was found."
         assert first.context["last_restaurant_id"] == "R001"
-        assert first.metrics["model_calls"] == 2 and first.metrics["tool_calls"] == 1
+        assert first.metrics["model_calls"] == 1 and first.metrics["tool_calls"] == 1
+        assert first.metrics["tool_names"] == ["search_restaurants"]
+        assert first.metrics["tool_call_counts"] == {"search_restaurants": 1}
 
         second = await first_manager.turn(
             authenticated_owner_id="owner-a", conversation_id=first.conversation_id,
@@ -95,7 +98,7 @@ def test_multi_turn_memory_refs_checkpoint_recovery_reset_and_owner_isolation() 
         )
         assert second.response == "Dosa House has Idli and Plain Dosa."
         assert second.context["selected_dish_ids"] == ["D0001", "D0002"]
-        assert second.metrics["model_calls"] == 2 and second.metrics["tool_calls"] == 1
+        assert second.metrics["model_calls"] == 1 and second.metrics["tool_calls"] == 1
 
         recovered_graph = build_graph(model, mcp_client=_conversation_tools(), checkpointer=checkpointer)
         recovered_manager = ConversationManager(recovered_graph, checkpointer)
@@ -216,7 +219,7 @@ def test_repeated_model_only_failures_replace_the_previous_failed_exchange() -> 
 
 def test_dessert_clarification_flow_fits_dynamic_context_and_updates_cart() -> None:
     class SearchArgs(BaseModel):
-        city: str
+        city: str | None = None
 
     class MenuArgs(BaseModel):
         restaurant_id: str
@@ -245,7 +248,8 @@ def test_dessert_clarification_flow_fits_dynamic_context_and_updates_cart() -> N
         "prep_minutes": 18, "rating": 4.2,
     } for index in range(127, 145))
 
-    async def search_restaurants(city: str):
+    async def search_restaurants(city: str | None = None):
+        city = city or "Pune"
         return {"restaurants": [{"restaurant_id": "R001", "name": "Sweet House", "city": city,
                                  "cuisine": ["Indian desserts"], "rating": 4.5, "is_open": True,
                                  "price_band": 1, "eta_minutes": 25}]}
@@ -431,8 +435,16 @@ def _approval_graph(checkpointer, *, high_value=False, expired=False, stale=Fals
     async def preview_order():
         return preview
 
+    async def view_cart():
+        return {"cart": {"restaurant": {"restaurant_id": "R001", "name": "Dosa"},
+                          "items": [{"dish_id": "D0001", "name": "Idli", "quantity": 2,
+                                     "unit_price": 80, "line_total": 160}], "total": 160,
+                          "version": 4, "eta_minutes": 25}}
+
     preview_tool = StructuredTool.from_function(coroutine=preview_order, name="preview_order",
                                                description="Create a mocked authoritative preview.", args_schema=NoArgs)
+    cart_tool = StructuredTool.from_function(coroutine=view_cart, name="view_cart",
+                                             description="Read current authoritative cart.", args_schema=NoArgs)
 
     class FakeMCP:
         def __init__(self):
@@ -441,7 +453,7 @@ def _approval_graph(checkpointer, *, high_value=False, expired=False, stale=Fals
 
         async def langchain_tools(self, allowed):
             assert "preview_order" in allowed
-            return [preview_tool]
+            return [preview_tool, cart_tool]
 
         async def approve_high_value(self, requested_id):
             assert requested_id == confirmation_id
@@ -459,7 +471,11 @@ def _approval_graph(checkpointer, *, high_value=False, expired=False, stale=Fals
         def bind_tools(self, _tools):
             return self
 
-        async def ainvoke(self, _messages):
+        async def ainvoke(self, messages):
+            if not any(isinstance(item, ToolMessage) and item.name == "view_cart" for item in messages):
+                return AIMessage(content="", tool_calls=[{
+                    "name": "view_cart", "args": {}, "id": "view-cart-call", "type": "tool_call"
+                }])
             return AIMessage(content="", tool_calls=[{
                 "name": "preview_order", "args": {}, "id": "preview-call", "type": "tool_call"
             }])
@@ -504,7 +520,7 @@ def test_interrupt_approval_rejection_high_value_expiry_stale_replay_and_recover
         high_store = InMemorySaver()
         high_graph, high_mcp, high_id = _approval_graph(high_store, high_value=True)
         high_manager = ConversationManager(high_graph, high_store)
-        high_pending = await high_manager.turn(authenticated_owner_id="owner-high", text="Preview expensive order")
+        high_pending = await high_manager.turn(authenticated_owner_id="owner-high", text="Preview my order")
         first = await high_manager.resume_approval(authenticated_owner_id="owner-high", conversation_id=high_pending.conversation_id,
             pending_preview_id=high_id, decision="approve", stage="primary")
         assert first["status"] == "pending_approval" and first["approval_stage"] == "high_value"
@@ -575,6 +591,8 @@ def _tracking_graph(checkpointer, *, order_count=1, cancellation_error=None):
         async def call(self, name, arguments):
             if name == "list_orders":
                 return await list_orders()
+            if name == "track_order":
+                return base_order
             if name == "cancel_order":
                 self.cancellations += 1
                 if cancellation_error:

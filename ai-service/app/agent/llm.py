@@ -24,6 +24,7 @@ def create_llm(settings: Settings) -> ChatOpenAI:
         temperature=settings.llm_temperature,
         timeout=settings.llm_timeout_seconds,
         max_tokens=settings.llm_max_output_tokens,
+        include_response_headers=True,
         # Retry policy lives in invoke_with_retry so attempts and the deadline
         # are visible and bounded in one place.
         max_retries=0,
@@ -72,12 +73,29 @@ def _is_transient(error: Exception) -> bool:
     )
 
 
+def _is_malformed_tool_call(error: Exception) -> bool:
+    body = getattr(error, "body", None)
+    details = body.get("error", {}) if isinstance(body, dict) else {}
+    if not isinstance(details, dict):
+        return False
+    response = getattr(error, "response", None)
+    status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
+    code = details.get("code") or getattr(error, "code", None)
+    provider_type = details.get("type")
+    failed_generation = isinstance(details.get("failed_generation"), dict)
+    return status == 400 and (
+        (code == "tool_use_failed" and provider_type == "invalid_request_error")
+        or failed_generation
+    )
+
+
 async def invoke_with_retry(model, messages, *, max_attempts: int, deadline_seconds: float, before_attempt=None):
     """Retry only provider invocation; no application tool is executed here."""
     started = time.monotonic()
     pacing_seconds = 0.0
     attempts = 0
     failures = 0
+    regenerated_malformed_call = False
     while True:
         if before_attempt is not None:
             pacing_started = time.monotonic()
@@ -92,14 +110,16 @@ async def invoke_with_retry(model, messages, *, max_attempts: int, deadline_seco
             return result, {"model_attempts": attempts, "model_failures": failures,
                             "model_latency_ms": round((time.monotonic() - started - pacing_seconds) * 1000),
                             "pacing_wait_ms": round(pacing_seconds * 1000)}
-        except (AuthenticationError, BadRequestError) as error:
-            setattr(error, "twiggy_model_metrics", {"model_attempts": attempts, "model_failures": 1,
-                                                       "model_latency_ms": round((time.monotonic() - started - pacing_seconds) * 1000),
-                                                       "pacing_wait_ms": round(pacing_seconds * 1000)})
-            raise
         except Exception as error:
+            malformed = _is_malformed_tool_call(error)
+            if malformed and not regenerated_malformed_call and attempts <= max_attempts:
+                regenerated_malformed_call = True
+                failures += 1
+                remaining = deadline_seconds - (time.monotonic() - started - pacing_seconds)
+                if remaining > 0:
+                    continue
             failures += 1
-            if not _is_transient(error) or attempts >= max_attempts:
+            if isinstance(error, (AuthenticationError, BadRequestError)) or not _is_transient(error) or attempts >= max_attempts:
                 setattr(error, "twiggy_model_metrics", {"model_attempts": attempts, "model_failures": failures,
                                                            "model_latency_ms": round((time.monotonic() - started - pacing_seconds) * 1000),
                                                            "pacing_wait_ms": round(pacing_seconds * 1000)})

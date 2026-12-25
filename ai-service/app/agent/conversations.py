@@ -4,6 +4,7 @@ import re
 import time
 import uuid
 import asyncio
+from collections import Counter
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -56,7 +57,7 @@ class ConversationTurn:
     messages: list[Any]
     context: dict[str, Any]
     cart_snapshot: dict[str, Any]
-    metrics: dict[str, int | float | str]
+    metrics: dict[str, Any]
     summary: str
     status: str = "ready"
     error_code: str | None = None
@@ -199,6 +200,7 @@ class ConversationManager:
             "conversation_id": conversation_id,
             "messages": [current_user_message],
             "current_user_message_id": current_user_message.id,
+            "cart_verified_this_turn": False,
             # These counters describe this turn only; the messages/context persist across turns.
             "model_iterations": 0,
             "tool_calls": 0,
@@ -279,13 +281,28 @@ class ConversationManager:
                 response = _cancellation_message(status)
         final_message = next((message for message in reversed(result.get("messages", []))
                               if isinstance(message, AIMessage)), None)
+        known_tool_names = {
+            "search_restaurants", "get_menu", "add_to_cart", "add_items_to_cart", "view_cart",
+            "update_cart_quantity", "remove_cart_item", "replace_cart_item", "preview_order",
+            "place_order", "track_order", "list_orders", "cancel_order",
+        }
+        turn_messages = result.get("messages", [])
+        current_start = next((index for index, message in enumerate(turn_messages)
+                              if getattr(message, "id", None) == current_user_message.id), len(turn_messages))
+        observed_tool_names = [message.name for message in turn_messages[current_start:]
+                               if getattr(message, "type", None) == "tool"
+                               and getattr(message, "name", None) in known_tool_names]
+        safe_tool_names = sorted(set(observed_tool_names))
+        turn_metrics = dict(result.get("metrics", metrics))
+        turn_metrics["tool_names"] = safe_tool_names
+        turn_metrics["tool_call_counts"] = dict(Counter(observed_tool_names))
         return ConversationTurn(
             conversation_id=conversation_id,
             response=response or (final_message.content if final_message and isinstance(final_message.content, str) else ""),
             messages=result.get("messages", []),
             context=result.get("conversation_context", {}),
             cart_snapshot=result.get("cart_snapshot", {}),
-            metrics=result.get("metrics", metrics),
+            metrics=turn_metrics,
             summary=result.get("conversation_summary", ""),
             status=status,
             error_code=result.get("failure_code"),
