@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     backend_base_url: AnyHttpUrl = "http://127.0.0.1:5000"
+    allowed_origins: str = ""
     service_host: str = "127.0.0.1"
     service_port: int = Field(default=8000, ge=1, le=65535)
     http_timeout_seconds: float = Field(default=10, gt=0, le=120)

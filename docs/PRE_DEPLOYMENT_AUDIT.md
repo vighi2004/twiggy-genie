@@ -133,3 +133,13 @@ The tracking/Hinglish supplemental plan is to use a dedicated fresh account, fir
 7. Confirm MongoDB replica-set/transaction support for group checkout/cleanup; deployment concurrency and multi-process SSE request replay are not proven. Do not advertise those as deployment verified.
 
 **Readiness: not ready to deploy/submit yet.** Local contracts and regression coverage are broad, but the current model candidate has no current-code live benchmark, public runtime/Inspector evidence is absent, root README/submission package is incomplete, and current source is uncommitted. Do not infer live correctness from offline tests.
+
+## Production readiness update (#74, 2026-12-26)
+
+Prepared `render.yaml` for separate single-instance Express and FastAPI web services, `frontend/vercel.json` for the Vite SPA and direct React Router refresh, Python/Node version markers, an exact variable matrix and a submission-ready README. Added FastAPI CORS restricted to configured `ALLOWED_ORIGINS`, backend database readiness, and AI readiness paths. CORS is disabled by default when no origins are configured; production must set the exact deployed Vercel origin on both services. Render's assigned `$PORT` is used by the Python start command; Express already reads `PORT`.
+
+No deployment URLs, public smoke tests, Inspector transcript, Atlas-from-host test or current live Groq pilot are available. Render free-tier sleep, cold start, 0.1 CPU/512 MB, ephemeral filesystem, no scaling and shared free-hours limits are documented in README. The blueprint keeps one AI instance because request replay/concurrency state is process-local. The official brief was not found in the repository, so requirement mapping remains based on project planning/audit files. The pasted task reports the portal deadline as 2026-12-27 11:59 PM IST; the older project internal freeze is 2026-12-26 8 PM IST.
+
+Verification addendum (#74): `backend/npm test` passed; 179 AI tests passed with only the local MCP HTTP integration test file excluded; focused health/CORS tests passed (2); frontend tests and build passed, and the Vercel config JSON and lockfile check are valid. The MCP HTTP integration test remained active without completion output and was interrupted, so the current full AI suite is not claimed to pass. `git diff --check` passed. No Groq calls, Atlas writes, deploys or commits occurred.
+
+#74.1 closes the local test interruption: the independent MCP HTTP integration passed in 59.08 seconds and the entire AI suite passed (180 tests, 65.55s). An authenticated local MCP initialize/list also found all eight mandatory tools. The timeout was due to repeated HTTPX SSL-context creation latency on this Windows workspace and reproduced outside the sandbox; no #74 defect was found.

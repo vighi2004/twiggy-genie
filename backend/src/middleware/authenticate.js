@@ -11,6 +11,10 @@ function jwtConfig() {
   return { secret: JWT_SECRET, issuer: JWT_ISSUER, audience: JWT_AUDIENCE, expiresIn: JWT_EXPIRES_IN };
 }
 
+export function validateJwtConfig() {
+  jwtConfig();
+}
+
 export function createAccessToken(userId) {
   const config = jwtConfig();
   return jwt.sign({}, config.secret, {

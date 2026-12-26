@@ -492,3 +492,14 @@ Dataset-backed checks use the original JSON fixture and a fixed 19:00 IST clock.
 - Extended shared operation parsing for combined increment amount, displayed option reference, and dish name; named increment targets no longer retain the word "quantity". A successful cart add/update retains a small canonical last-item reference for unqualified follow-up increments.
 - Scoped `card` transcript correction to clear shopping vocabulary, before deterministic route selection; payment-card language is preserved. Discovery option ordinals are resolved against displayed candidates, while cart-item ordinals resolve only against a fresh cart read. Existing guarded MCP mutation and authoritative cart-result formatting remain in use.
 - Verification: full AI suite passed (179 tests), backend `npm test` passed, frontend `npm test` passed, frontend `npm run build` passed (2,054 modules), and `git diff --check` passed. The frontend test/build needed the already-authorized outside-sandbox rerun after an initial esbuild `spawn EPERM`. No live Groq request, commit, or deployment was made.
+
+## #74 deployment preparation (2026-12-26)
+
+- Current task: deployment configuration and submission readiness prepared. Verification pending.
+- Changes: `render.yaml`, `frontend/vercel.json`, Node/Python version pins, environment matrix and complete root README; FastAPI CORS and readiness plus Express DB readiness.
+- External status: no deploy, resources, live model call or public smoke tests performed. Keep all untracked intermediate evaluation artifacts intact.
+- Official brief is not present in repository. External deadline reported by the task is 2026-12-27 11:59 PM IST; internal project freeze remains 2026-12-26 8 PM IST.
+
+#74 local verification addendum: backend `npm test` passed; AI regression passed 179 tests when the stalled MCP HTTP integration file was excluded; focused AI health/CORS tests passed (2); `uv lock --check` passed; frontend tests/build passed (2,054 modules); Vercel config JSON and `git diff --check` passed. The MCP HTTP integration test did not complete locally and was interrupted; the full AI suite therefore remains unverified for this task. Public deployment/URLs remain unavailable. No untracked evaluation artifacts were edited.
+
+#74.1 verification correction: the earlier #74 entry marked the full AI suite incomplete because its first bounded run was manually interrupted. Follow-up isolated integration test passed in 59.08 seconds, and the complete AI suite passed 180 tests in 65.55 seconds. Authenticated local official MCP initialize/list found all eight required names. Stack dumps locate the slow phase at repeated HTTPX SSL context creation on Windows; the same delay reproduced outside the sandbox. This is a local test latency issue, not a CORS/startup regression. No code changes were needed.

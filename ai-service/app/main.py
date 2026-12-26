@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.backend_client.client import BackendApiClient
@@ -18,6 +19,20 @@ from app.tools import catalog as _catalog_tools
 from app.tools import ordering as _ordering_tools
 
 settings = get_settings()
+
+
+def configure_browser_cors(application: FastAPI, origins_setting: str) -> None:
+    allowed_origins = [origin.strip() for origin in origins_setting.split(",") if origin.strip()]
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "X-Genie-Response-Language",
+                       "MCP-Protocol-Version", "MCP-Session-Id"],
+        expose_headers=["MCP-Session-Id", "MCP-Protocol-Version"],
+        max_age=600,
+    )
 
 
 def create_app(backend_api_client: BackendApiClient | None = None, conversation_manager=None) -> FastAPI:
@@ -87,10 +102,16 @@ def create_app(backend_api_client: BackendApiClient | None = None, conversation_
 
     application = FastAPI(title="Twiggy Genie AI Service", version="0.1.0", lifespan=lifespan)
     application.add_middleware(MCPBearerAuthMiddleware)
+    configure_browser_cors(application, settings.allowed_origins)
 
     @application.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @application.get("/health/ready")
+    def readiness() -> dict[str, str]:
+        # Startup only succeeds after app dependencies are initialized; no private values are returned.
+        return {"status": "ready"}
 
     @application.exception_handler(RequestValidationError)
     async def safe_validation_error(_request: Request, _error: RequestValidationError) -> JSONResponse:

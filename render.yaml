@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: twiggy-commerce-api
+    runtime: node
+    rootDir: backend
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health/ready
+    envVars:
+      - key: NODE_VERSION
+        value: 22.12.0
+      - key: NODE_ENV
+        value: production
+      - key: JWT_ISSUER
+        value: twiggy-genie-api
+      - key: JWT_AUDIENCE
+        value: twiggy-genie-clients
+      - key: JWT_EXPIRES_IN
+        value: 1h
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: MONGODB_SERVER_SELECTION_TIMEOUT_MS
+        value: "10000"
+
+  - type: web
+    name: twiggy-ai-service
+    runtime: python
+    rootDir: ai-service
+    buildCommand: pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run --frozen uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health/ready
+    envVars:
+      - key: BACKEND_BASE_URL
+        sync: false
+      - key: MCP_SERVER_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: openai/gpt-oss-120b
+      - key: AGENT_CHECKPOINT_MONGODB_URI
+        sync: false
+      - key: PYTHONUNBUFFERED
+        value: "1"

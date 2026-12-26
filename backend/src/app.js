@@ -19,6 +19,14 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
   .map((origin) => origin.trim())
   .filter(Boolean);
 
+for (const origin of allowedOrigins) {
+  let parsed;
+  try { parsed = new URL(origin); } catch { throw new Error('ALLOWED_ORIGINS must contain valid HTTP(S) origins.'); }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.origin !== origin) {
+    throw new Error('ALLOWED_ORIGINS must contain origins without paths or trailing slashes.');
+  }
+}
+
 app.use(cors({ origin: allowedOrigins.length ? allowedOrigins : false }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/health', healthRoutes);
