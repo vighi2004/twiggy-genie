@@ -10,10 +10,13 @@ from langchain_core.tools import StructuredTool
 from openai import APIConnectionError, APITimeoutError, AuthenticationError, BadRequestError, RateLimitError
 from pydantic import BaseModel, ValidationError
 
-from app.agent.graph import (LLMInvocationError, _direct_read_spec, _initial_required_tool, _malformed_tool_message_count, _provider_rate_limit_values,
+from app.agent.graph import (LLMInvocationError, _catalog_query, _direct_read_spec, _extract_meal_period, _initial_required_tool, _malformed_tool_message_count, _provider_rate_limit_values,
                              _provider_request_diagnostics,
                              _safe_provider_error, _requires_catalog_discovery, _requires_menu_discovery,
-                             _tool_grounding_error, build_graph)
+                             _tool_grounding_error, _extract_dish_query, _extract_price_limit,
+                             _localized_stop, _format_verified_dish_response, _explicit_checkout_request,
+                             _explicit_order_history_request, _explicit_cart_add_request, _is_contextual_followup, build_graph)
+from app.agent.graph import _extract_named_restaurant
 from app.agent.llm import _retry_after_seconds, create_llm, invoke_with_retry
 from app.agent import llm as llm_module
 from app.agent.mcp_client import MCPClientError, MCPToolClient, _json_type
@@ -151,11 +154,13 @@ def test_catalog_grounding_rejects_unseen_ids_and_requires_fresh_cart_before_pre
     assert _tool_grounding_error("add_to_cart", {"dish_id": "D0001"}, context, False) is None
     assert _tool_grounding_error("preview_order", {}, context, False) == "CART_REVIEW_REQUIRED"
     assert _tool_grounding_error("preview_order", {}, context, True) is None
+    assert _tool_grounding_error("remove_cart_item", {"dish_id": "D0001"}, context, False) == "CART_RESULT_REQUIRED"
+    assert _tool_grounding_error("remove_cart_item", {"dish_id": "D0001"}, context, True) is None
 
 
 @pytest.mark.parametrize(("text", "expected"), [
-    ("I want prawn curry", "search_restaurants"),
-    ("a vegetarian dinner without dairy under 350", "search_restaurants"),
+    ("I want prawn curry", "search_dishes"),
+    ("a vegetarian dinner without dairy under 350", "search_dishes"),
     ("jain food, gluten free", "search_restaurants"),
     ("chinese food, I am allergic to soy", "search_restaurants"),
     ("chicken biryani for two", "search_restaurants"),
@@ -163,6 +168,12 @@ def test_catalog_grounding_rejects_unseen_ids_and_requires_fresh_cart_before_pre
     ("veg khana mangao, 300 ke andar", "search_restaurants"),
     ("show my cart", "view_cart"),
     ("track my last order", "list_orders"),
+    ("my all orders", "list_orders"),
+    ("show me my previous orders", "list_orders"),
+    ("placed order all which are there in cart", "view_cart"),
+    ("checkout the items in my cart", "view_cart"),
+    ("remove that item from my cart", "view_cart"),
+    ("add jeera rice to my cart", "search_dishes"),
     ("make it two", None),
     ("don't order anything", None),
 ])
@@ -184,6 +195,232 @@ def test_direct_read_spec_requires_grounded_single_restaurant_and_does_not_resol
         "last_restaurant_id": "R001", "selected_restaurant_ids": ["R001", "R002"],
     }) is None
     assert _direct_read_spec("make it two", {"selected_dish_ids": ["D0001"]}) is None
+
+
+def test_order_history_checkout_precedence_and_context_followups():
+    assert _explicit_checkout_request("placed order all which are there in cart")
+    assert not _explicit_checkout_request("Should I place an order?")
+    assert _explicit_order_history_request("my all orders")
+    assert _explicit_order_history_request("मेरे सभी ऑर्डर दिखाओ")
+    assert _explicit_order_history_request("mere saare orders dikhao")
+    assert not _explicit_order_history_request("track my latest order")
+    assert _is_contextual_followup("make it two")
+    assert _is_contextual_followup("remove that item")
+    assert not _is_contextual_followup("i need jeera rice")
+    assert _explicit_cart_add_request("Add jeera rice to my cart")
+    assert _explicit_cart_add_request("Order one burger")
+    assert not _explicit_cart_add_request("I need jeera rice")
+
+
+@pytest.mark.parametrize(("text", "dish"), [
+    ("i need jeera rice", "jeera rice"),
+    ("i need pani puri", "pani puri"),
+    ("Mujhe jeera rice chahiye", "jeera rice"),
+    ("मुझे बिरयानी चाहिए", "बिरयानी"),
+])
+def test_named_food_requests_are_direct_dish_discovery(text, dish):
+    assert _extract_dish_query(text) == dish
+    assert _initial_required_tool(text) == "search_dishes"
+    assert _direct_read_spec(text)[0] == "search_dishes"
+
+
+@pytest.mark.parametrize(("text", "query"), [
+    ("मुझे पनीर बिरयानी चाहिए।", "paneer biryani"),
+    ("मुझे जीरा राइस चाहिए।", "jeera rice"),
+    ("मुझे नींबू चावल चाहिए।", "lemon rice"),
+    ("मुझे गुलाब जामुन चाहिए।", "gulab jamun"),
+    ("मुझे मसाला चाय चाहिए।", "masala chai"),
+])
+def test_catalog_query_resolves_common_hindi_food_vocabulary(text, query):
+    extracted = _extract_dish_query(text)
+    assert extracted is not None
+    assert _catalog_query(extracted) == query
+    tool_name, arguments = _direct_read_spec(text)
+    assert tool_name == "search_dishes"
+    assert arguments["query"] == query
+    assert arguments["original_query"] == extracted
+
+
+@pytest.mark.parametrize(("text", "query", "price"), [
+    ("I need a burger which is under 100 rupees", "burger", 100),
+    ("Mujhe paneer tikka chahiye", "paneer tikka", None),
+    ("मुझे बिरयानी चाहिए", "बिरयानी", None),
+])
+def test_multilingual_named_dish_routes_directly_with_budget(text, query, price):
+    assert _requires_catalog_discovery(text)
+    assert _extract_dish_query(text) == query
+    assert _extract_price_limit(text) == price
+    assert _initial_required_tool(text) == "search_dishes"
+    spec = _direct_read_spec(text)
+    assert spec[0] == "search_dishes"
+    assert spec[1]["query"] == ("biryani" if query == "बिरयानी" else query)
+    assert spec[1].get("max_price") == price
+
+
+@pytest.mark.parametrize(("text", "period", "limit"), [
+    ("Find a veg dinner under ₹500", "dinner", 500),
+    ("Mujhe veg dinner chahiye 500 ke andar", "dinner", 500),
+    ("मुझे रात का खाना चाहिए", "dinner", None),
+])
+def test_broad_meal_requests_route_to_profile_aware_dish_search(text, period, limit):
+    assert _extract_meal_period(text) == period
+    assert _initial_required_tool(text) == "search_dishes"
+    name, arguments = _direct_read_spec(text)
+    assert name == "search_dishes"
+    assert arguments["meal_period"] == period
+    assert arguments["query"] == period
+    assert arguments.get("max_price") == limit
+
+
+@pytest.mark.parametrize("text", [
+    "I am hungry", "Suggest something to eat", "What can I eat?",
+    "Find vegetarian main courses under ₹2000", "Find an available main course under ₹2000",
+])
+def test_broad_discovery_and_main_course_requests_use_dish_search(text):
+    assert _initial_required_tool(text) == "search_dishes"
+    name, arguments = _direct_read_spec(text)
+    assert name == "search_dishes"
+    assert arguments["query"] in {"food", "main_course"}
+    assert arguments.get("max_price") == (2000 if "2000" in text else None)
+
+
+@pytest.mark.parametrize("text", ["I need Jeera Rice", "I want pani puri", "Mujhe daal tadka chahiye"])
+def test_named_dish_requests_remain_compact_and_catalog_searchable(text):
+    query = _extract_dish_query(text)
+    assert query is not None
+    assert len(query.split()) <= 3
+    assert _direct_read_spec(text)[0] == "search_dishes"
+
+
+@pytest.mark.parametrize(("text", "period"), [
+    ("Suggest breakfast", "breakfast"),
+    ("What can I eat for lunch?", "lunch"),
+    ("Suggest an evening snack", "evening_snack"),
+    ("Recommend a dessert", "dessert"),
+    ("नाश्ते में क्या मिलेगा?", "breakfast"),
+    ("Mujhe lunch suggest karo", "lunch"),
+])
+def test_meal_requests_are_structured_and_keep_requested_period(text, period):
+    assert _extract_meal_period(text) == period
+    name, arguments = _direct_read_spec(text)
+    assert name == "search_dishes"
+    assert arguments["meal_period"] == period
+    assert arguments["query"] == period
+
+
+def test_named_restaurant_and_dish_are_separate_search_entities():
+    text = "Find Gulab Jamun at Spice Point 50"
+    assert _extract_dish_query(text) == "Gulab Jamun"
+    assert _extract_named_restaurant(text) == "Spice Point 50"
+    assert _initial_required_tool(text) == "search_restaurants"
+    name, arguments = _direct_read_spec(text)
+    assert name == "search_restaurants"
+    assert arguments["name"] == "Spice Point 50"
+    assert _direct_read_spec(text, {"selected_restaurant_ids": ["R050"], "last_restaurant_id": "R050"},
+                             ["search_restaurants:grounded-result"])[0] == "get_menu"
+
+
+def test_bare_named_dish_phrase_routes_to_authoritative_dish_search():
+    assert _initial_required_tool("Jeera Rice") == "search_dishes"
+    assert _direct_read_spec("Jeera Rice")[1]["query"] == "Jeera Rice"
+
+
+@pytest.mark.parametrize(("text", "dish"), [
+    ("Show all Paneer Biryani options", "Paneer Biryani"),
+    ("Show me all Jeera Rice options", "Jeera Rice"),
+    ("Which types of biryani are available?", "biryani"),
+    ("List all available biryanis", "biryanis"),
+    ("कौन कौन सी बिरयानी उपलब्ध है?", "बिरयानी"),
+    ("Aur Paneer Biryani ke options dikhao", "Paneer Biryani"),
+])
+def test_named_dish_listing_phrases_route_to_catalog_search(text, dish):
+    assert _extract_dish_query(text) == dish
+    name, arguments = _direct_read_spec(text)
+    assert name == "search_dishes"
+    assert arguments["query"]
+
+
+def test_more_options_reuses_saved_search_with_next_offset_and_constraints():
+    context = {"dish_search_context": {
+        "query": "Paneer Biryani", "original_query": "Paneer Biryani", "city": "Mumbai",
+        "max_price": 400, "meal_period": None, "sort": "rating", "next_offset": 3,
+    }}
+    for text in ("Show more", "Any other options?", "और विकल्प दिखाओ।", "Aur options dikhao"):
+        name, arguments = _direct_read_spec(text, context)
+        assert name == "search_dishes"
+        assert arguments == {"query": "Paneer Biryani", "original_query": "Paneer Biryani",
+                            "city": "Mumbai", "max_price": 400, "sort": "rating",
+                            "limit": 10, "offset": 3}
+
+
+def test_result_listing_explains_partial_count_and_page_range():
+    response = _format_verified_dish_response(
+        [{"name": "Biryani", "restaurant_name": "Cafe", "price": 200, "dish_id": "D0001"}] * 3,
+        [], True, 37, "en-IN", offset=3)
+    assert "Showing 4–6 of 37 eligible dish records" in response
+    assert "Ask for more options to continue" in response
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("burger under 100 rupees", 100),
+    ("burger 100 ke andar", 100),
+    ("बर्गर ₹१०० से कम", 100),
+])
+def test_budget_limits_parse_english_hinglish_and_devanagari_numbers(text, expected):
+    assert _extract_price_limit(text) == expected
+
+
+def test_profile_aware_dish_search_returns_only_grounded_results_without_model_or_mutation():
+    from pydantic import BaseModel
+
+    calls = []
+    class SearchArgs(BaseModel):
+        query: str
+        max_price: int | None = None
+        limit: int = 10
+        sort: str = "rating"
+        city: str | None = None
+
+    async def search_dishes(query, max_price=None, limit=10, sort="rating", city=None):
+        calls.append((query, max_price, city))
+        return {"query": query, "city": "Mumbai", "max_price": max_price or 500,
+                "matches": [{"dish_id": "D0091", "restaurant_id": "R009", "name": "Catalog Burger",
+                             "restaurant_name": "Cafe", "city": "Mumbai", "cuisine": "Street Food",
+                             "dietary_type": "veg", "jain_friendly": True, "allergens": [],
+                             "price": 80, "rating": 4.5, "eta_minutes": 25}],
+                "alternatives": [], "total": 1, "complete": True, "message": None}
+    tool = StructuredTool.from_function(coroutine=search_dishes, name="search_dishes",
+                                        description="Current safe catalog search", args_schema=SearchArgs)
+    class Client:
+        async def langchain_tools(self, _allowed):
+            return [tool]
+    class Model:
+        def bind_tools(self, _tools, **_kwargs):
+            raise AssertionError("A grounded named-dish request should finish without another model call")
+    result = asyncio.run(build_graph(Model(), mcp_client=Client()).ainvoke({
+        "messages": [HumanMessage(content="I need a burger which is under 100 rupees", id="turn")],
+        "current_user_message_id": "turn", "conversation_context": {}, "tool_signatures": [],
+        "pending_confirmation": None, "profile_context": {"city": "Mumbai", "diet": "veg", "allergens": ["peanut"], "budget": 400},
+    }))
+    assert calls == [("burger", 100, None)]
+    assert result["messages"][-1].content.startswith("These are current catalog matches:")
+    assert "1. Catalog Burger at Cafe — ₹80 (D0091), about 25 min" in result["messages"][-1].content
+    assert result["metrics"]["tool_calls"] == 1
+    assert result["dish_search_complete_this_turn"] is True
+
+
+def test_complete_no_match_and_incomplete_search_are_not_conflated_and_stops_are_localized():
+    assert "No currently open dish" in _format_verified_dish_response([], [], True, 0, "en-IN")
+    assert "catalog matches" not in _format_verified_dish_response([], [], False, 0, "en-IN")
+    assert "मैं" in _localized_stop("model_iteration_limit", "hi-IN")
+    assert "Main" in _localized_stop("model_iteration_limit", "hinglish")
+
+
+def test_production_defaults_are_not_evaluation_pacing_or_iteration_overrides():
+    settings = Settings(_env_file=None)
+    assert settings.llm_test_attempt_pacing_seconds == 0
+    assert settings.agent_max_model_iterations == 8
+    assert settings.llm_max_attempts == 2
 
 
 def test_ambiguous_edit_reaches_model_without_direct_mcp_mutation():
@@ -226,10 +463,21 @@ def test_mocked_llm_uses_atomic_batch_cart_tool_once() -> None:
         ]}}
     batch_tool = StructuredTool.from_function(coroutine=add_items, name="add_items_to_cart",
                                                description="Atomic batch add.", args_schema=BatchArgs)
+    class SearchArgs(BaseModel):
+        query: str | None = None
+        limit: int = 10
+        sort: str = "rating"
+    async def search_dishes(query=None, limit=10, sort="rating"):
+        return {"matches": [
+            {"dish_id": "D0001", "restaurant_id": "R001", "name": "Pizza", "restaurant_name": "Pizzeria", "price": 250, "allergens": []},
+            {"dish_id": "D0002", "restaurant_id": "R001", "name": "Burger", "restaurant_name": "Pizzeria", "price": 250, "allergens": []},
+        ], "total": 2, "complete": True}
+    search_tool = StructuredTool.from_function(coroutine=search_dishes, name="search_dishes",
+        description="Find eligible dishes", args_schema=SearchArgs)
     class FakeMCP:
         async def langchain_tools(self, allowed):
             assert "add_items_to_cart" in allowed
-            return [batch_tool]
+            return [search_tool, batch_tool]
     class MockModel:
         calls = 0
         def bind_tools(self, tools, **_kwargs):
@@ -250,7 +498,7 @@ def test_mocked_llm_uses_atomic_batch_cart_tool_once() -> None:
     }))
     assert len(calls) == 1 and calls[0] == [{"dish_id": "D0001", "quantity": 2}, {"dish_id": "D0002", "quantity": 1}]
     assert result["cart_snapshot"]["version"] == 4
-    assert result["metrics"]["tool_calls"] == 1
+    assert result["metrics"]["tool_calls"] == 2
 
 
 def test_llm_factory_rejects_missing_credentials_and_model() -> None:
@@ -403,7 +651,11 @@ def test_graph_reports_pacing_separately_from_active_request_latency() -> None:
 
 
 def test_eval_attempt_pacing_setting_is_bounded_and_opt_in() -> None:
-    assert Settings(_env_file=None).llm_test_attempt_pacing_seconds == 0
+    defaults = Settings(_env_file=None)
+    assert defaults.llm_test_attempt_pacing_seconds == 0
+    assert defaults.agent_max_model_iterations == 8
+    assert defaults.llm_max_attempts == 2
+    assert defaults.llm_request_deadline_seconds == 45
     assert Settings(_env_file=None, llm_test_attempt_pacing_seconds=5).llm_test_attempt_pacing_seconds == 5
     assert Settings(_env_file=None, llm_test_attempt_pacing_seconds=65).llm_test_attempt_pacing_seconds == 65
     with pytest.raises(ValidationError):

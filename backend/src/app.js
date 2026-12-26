@@ -10,6 +10,7 @@ import cartRoutes from './routes/cartRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
 import groupOrderRoutes from './routes/groupOrderRoutes.js';
 import recommendationRoutes from './routes/recommendationRoutes.js';
+import dishRoutes from './routes/dishRoutes.js';
 
 const app = express();
 
@@ -29,6 +30,7 @@ app.use('/api/cart', cartRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/groups', groupOrderRoutes);
 app.use('/api/recommendations', recommendationRoutes);
+app.use('/api/dishes', dishRoutes);
 app.use(notFound);
 app.use(errorHandler);
 

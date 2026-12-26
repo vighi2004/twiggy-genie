@@ -19,7 +19,8 @@ class FakeBackend:
             raise BackendAuthenticationError("INVALID_TOKEN", "rejected", status_code=401)
         if token not in {"alice-token", "bob-token"}:
             raise BackendAuthenticationError("INVALID_TOKEN", "rejected", status_code=401)
-        return {"_id": "alice" if token == "alice-token" else "bob"}
+        return {"_id": "alice" if token == "alice-token" else "bob", "city": "Mumbai",
+                "dietaryPreference": "veg", "allergens": ["peanut"], "defaultBudget": 400}
 
     async def request(self, method, path, *, bearer_token, params=None):
         self.preference_calls.append((method, path, bearer_token))
@@ -180,7 +181,12 @@ def test_response_language_header_is_a_bounded_turn_hint_and_part_of_replay_iden
             first = await client.post("/api/conversations/stream", headers=headers,
                                       json={"message": "Mujhe dosa suggest karo", "request_id": str(uuid.uuid4())})
             assert first.status_code == 200
-            assert "Hindi (Devanagari script)" in model.prompts[0][0].content
+            assert "Hindi in Devanagari script" in model.prompts[0][0].content
+            assert '"city":"Mumbai"' in model.prompts[0][0].content
+            assert '"diet":"veg"' in model.prompts[0][0].content
+            assert '"allergens":["peanut"]' in model.prompts[0][0].content
+            assert '"budget":400' in model.prompts[0][0].content
+            assert "deliveryAddresses" not in model.prompts[0][0].content
             english_headers = {**headers, "X-Genie-Response-Language": "en-IN"}
             second = await client.post("/api/conversations/stream", headers=english_headers,
                                        json={"message": "Suggest a dosa", "request_id": str(uuid.uuid4())})

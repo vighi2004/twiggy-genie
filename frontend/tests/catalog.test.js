@@ -5,10 +5,27 @@ import { MemoryRouter } from 'react-router-dom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
+import { readFileSync, statSync } from 'node:fs';
 import { createCatalogApi } from '../src/services/catalogApi.js';
 import { createCheckoutApi } from '../src/services/checkoutApi.js';
 import { createGroupOrderApi } from '../src/services/groupOrderApi.js';
 import { parseGroupInvitation } from '../src/utils/groupInvitations.js';
+import { normalizeCuisine, representativeCuisineImage, supportedCuisineImageCategories } from '../src/utils/cuisineImages.js';
+
+const restaurantDataset = JSON.parse(readFileSync(new URL('../../dataset/restaurants.json', import.meta.url), 'utf8'));
+const datasetCuisines = new Set(restaurantDataset.map((restaurant) => normalizeCuisine(restaurant.cuisine)));
+assert.deepEqual([...datasetCuisines].sort(), [...supportedCuisineImageCategories].sort(), 'every supplied cuisine category has an explicit image mapping');
+for (const cuisine of datasetCuisines) {
+  const selected = representativeCuisineImage(cuisine, 'R0001');
+  const imagePath = new URL(`../public${selected}`, import.meta.url);
+  const bytes = readFileSync(imagePath);
+  assert.equal(bytes.toString('ascii', 0, 4), 'RIFF', `${cuisine} image is a local WebP asset`);
+  assert.equal(bytes.toString('ascii', 8, 12), 'WEBP', `${cuisine} image has a valid WebP signature`);
+  assert.ok(statSync(imagePath).size < 300_000, `${cuisine} image is optimized for the frontend`);
+}
+assert.equal(representativeCuisineImage('Uncatalogued cuisine', 'R0001'), '/images/home-carousel/thali.webp', 'unknown cuisines use a reliable local fallback');
+assert.equal(representativeCuisineImage('  NORTH--Indian ', 'R0007'), representativeCuisineImage('North Indian', 'R0007'), 'normalized cuisine and restaurant ID produce a stable image');
+assert.ok(new Set(Array.from({ length: 20 }, (_, index) => representativeCuisineImage('North Indian', `R${index}`))).size > 1, 'multi-image cuisines vary deterministically by restaurant ID');
 
 const calls = [];
 const api = createCatalogApi(async (...args) => { calls.push(args); return { items: [], page: 1, pages: 0, total: 0 }; });
@@ -63,8 +80,13 @@ assert.deepEqual(calls.slice(checkoutStart).map(([path, options]) => [path, opti
 const vite = await createServer({ configFile: fileURLToPath(new URL('../vite.config.js', import.meta.url)), server: { middlewareMode: true }, appType: 'custom' });
 try {
   const { DishCard } = await vite.ssrLoadModule('/src/pages/RestaurantMenuPage.jsx');
+  const { RestaurantCard } = await vite.ssrLoadModule('/src/pages/RestaurantDiscoveryPage.jsx');
+  const menuPageSource = readFileSync(new URL('../src/pages/RestaurantMenuPage.jsx', import.meta.url), 'utf8');
+  assert.match(menuPageSource, /<RepresentativeCuisineImage cuisine=\{restaurant\.cuisine\} restaurantId=\{restaurant\.id\}/, 'restaurant detail header selects imagery from canonical cuisine and restaurant ID');
   const { CartLine, PreviewPanel } = await vite.ssrLoadModule('/src/pages/CartPage.jsx');
   const { PersonalizedRecommendations } = await vite.ssrLoadModule('/src/pages/HomePage.jsx');
+  const { MealPeriodRecommendations } = await vite.ssrLoadModule('/src/pages/HomePage.jsx');
+  const { default: RepresentativeCuisineImage } = await vite.ssrLoadModule('/src/components/RepresentativeCuisineImage.jsx');
   const { default: AppShell } = await vite.ssrLoadModule('/src/components/navigation/AppShell.jsx');
   const { groupContributionChange } = await vite.ssrLoadModule('/src/pages/GroupOrderPage.jsx');
   const { GroupCheckoutPreview } = await vite.ssrLoadModule('/src/pages/GroupOrderPage.jsx');
@@ -72,6 +94,16 @@ try {
   const { AuthProvider } = await vite.ssrLoadModule('/src/context/AuthContext.jsx');
   const menuDish = { id: 'D0001', name: 'Paneer thali', veg_type: 'veg', jain_friendly: true, allergens: ['dairy'], price: 275, prep_minutes: 18, rating: 4.6, etaMinutes: 42 };
   const html = renderToStaticMarkup(React.createElement(DishCard, { dish: menuDish, restaurantOpen: true }));
+  const representativeHtml = renderToStaticMarkup(React.createElement(RepresentativeCuisineImage, { cuisine: 'Chinese', restaurantId: 'R-CHN', restaurantName: 'Wok House' }));
+  assert.match(representativeHtml, /\/images\/home-carousel\/chinese\.webp/);
+  assert.match(representativeHtml, /loading="lazy"/);
+  assert.match(representativeHtml, /not an actual photograph of the restaurant/);
+  const listingHtml = renderToStaticMarkup(React.createElement(MemoryRouter, null, React.createElement(RestaurantCard, { restaurant: { id: 'R-SEA', name: 'Coastal Kitchen', cuisine: 'Seafood', city: 'Mumbai', is_open: true, rating: 4.5, price_band: 2, etaMinutes: 35, distanceKm: 2.2, prepMinutes: 20 } })));
+  assert.match(listingHtml, /\/images\/home-carousel\/seafood\.webp/);
+  assert.match(listingHtml, /Representative image · not this restaurant/);
+  const mealPicksHtml = renderToStaticMarkup(React.createElement(MealPeriodRecommendations, { data: { meal_label: 'Lunch', picks: [{ dish_id: 'D1001', restaurant_id: 'R-SEA', name: 'Fish curry', restaurant_name: 'Coastal Kitchen', cuisine: 'Seafood', price: 240 }] } }));
+  assert.match(mealPicksHtml, /\/images\/home-carousel\/seafood\.webp/);
+  assert.match(mealPicksHtml, /Representative image · not this restaurant/);
   for (const expected of ['Paneer thali', 'Vegetarian', 'Jain friendly', 'Allergens: dairy', '₹275', 'Prep: about 18 min', 'about 42 min']) assert.ok(html.includes(expected), `menu rendering should include ${expected}`);
   const closedHtml = renderToStaticMarkup(React.createElement(DishCard, { dish: { ...menuDish, allergens: undefined }, restaurantOpen: false }));
   assert.ok(closedHtml.includes('Not fully listed'));

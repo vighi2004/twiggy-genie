@@ -10,7 +10,7 @@ import { Skeleton } from '../components/ui/Skeleton.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { usePageTitle } from '../hooks/usePageTitle.js';
 import { commerceApi } from '../services/commerceApi.js';
-import mealImage from '../assets/twiggy-home-meal.png';
+import RepresentativeCuisineImage from '../components/RepresentativeCuisineImage.jsx';
 
 const CUISINES = ['', 'South Indian', 'Chinese', 'Biryani', 'Street Food', 'Healthy', 'Desserts', 'North Indian', 'Seafood'];
 const initialFilters = { name: '', cuisine: '', price_band: '', min_rating: '', availability: '', max_distance_km: '', max_eta_minutes: '', sort: 'rating' };
@@ -60,13 +60,13 @@ export default function RestaurantDiscoveryPage() {
   </div>;
 }
 
-function RestaurantCard({ restaurant }) {
+export function RestaurantCard({ restaurant }) {
   const open = restaurant.is_open;
   return <Card className="group flex h-full flex-col overflow-hidden p-3 transition hover:-translate-y-0.5 hover:shadow-[0_15px_36px_rgba(35,60,43,0.09)]">
     <div className="relative h-40 overflow-hidden rounded-[18px] bg-[#e9eddf]">
-      <img src={mealImage} alt="Representative food photograph; this is not a photograph of the restaurant" className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" />
+      <RepresentativeCuisineImage cuisine={restaurant.cuisine} restaurantId={restaurant.id} restaurantName={restaurant.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" />
       <span className={`absolute left-3 top-3 rounded-full px-3 py-1.5 text-xs font-bold ${open ? 'bg-[#edf7e9] text-[#2d633d]' : 'bg-[#fff0e9] text-[#a44c32]'}`}>{open ? 'Open now' : 'Currently closed'}</span>
-      <span className="absolute bottom-3 right-3 rounded-full bg-white/90 px-3 py-1.5 text-[10px] font-semibold text-[var(--green)]">Representative cuisine image</span>
+      <span className="absolute bottom-3 right-3 rounded-full bg-white/90 px-3 py-1.5 text-[10px] font-semibold text-[var(--green)]">Representative image · not this restaurant</span>
     </div>
     <div className="flex flex-1 flex-col px-2 pb-2 pt-4">
       <div className="flex items-start justify-between gap-3"><div><h2 className="text-lg font-extrabold leading-snug text-[var(--green)]">{restaurant.name}</h2><p className="mt-1 text-sm text-[var(--ink-muted)]">{restaurant.cuisine} · {restaurant.city}</p></div><span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#fff6df] px-2.5 py-1.5 text-xs font-bold text-[#8c6421]"><Star size={13} fill="currentColor" />{Number(restaurant.rating).toFixed(1)}</span></div>

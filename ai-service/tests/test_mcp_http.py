@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import socket
 
 import httpx
@@ -8,6 +8,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from app.backend_client.client import BackendApiClient
 from app.main import create_app
+from app.agent.mcp_client import MCPToolClient
 
 
 def _unused_port() -> int:
@@ -23,6 +24,8 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
         eval_requests: list[httpx.Request] = []
         mutation_calls: dict[str, int] = {}
         placed_confirmations: set[str] = set()
+        conversational_cart = {"restaurant": None, "items": [], "total": 0, "currency": "INR", "version": 1, "eta_minutes": None}
+        conversational_mode = False
 
         async def backend_handler(request: httpx.Request) -> httpx.Response:
             token = request.headers.get("authorization", "").removeprefix("Bearer ")
@@ -45,6 +48,59 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                     200,
                     json={"user": {"_id": f"user-{token[-1]}", "dietaryPreference": "veg"}},
                 )
+            if request.method == "GET" and request.url.path == "/api/dishes/search" and token == "valid-a":
+                query = request.url.params.get("query", "")
+                matches = [
+                    {"id": "D1001", "restaurant_id": "R001", "name": "Dum Biryani", "restaurant_name": "Pune Kitchen", "city": "Pune", "cuisine": "Biryani", "veg_type": "veg", "jain_friendly": False, "allergens": [], "price": 250, "rating": 4.7, "eta_minutes": 25},
+                    {"id": "D1002", "restaurant_id": "R001", "name": "Dum Biryani Special", "restaurant_name": "Pune Kitchen", "city": "Pune", "cuisine": "Biryani", "veg_type": "veg", "jain_friendly": False, "allergens": [], "price": 310, "rating": 4.6, "eta_minutes": 27},
+                ]
+                return httpx.Response(200, json={"query": query, "city": "Pune", "max_price": 500, "matches": matches, "alternatives": [], "total": len(matches), "complete": True})
+            if request.url.path == "/api/cart" and request.method == "GET" and token == "valid-a":
+                if conversational_mode:
+                    return httpx.Response(200, json={"cart": conversational_cart})
+                return httpx.Response(200, json={"cart": {"restaurant": None, "items": [], "total": 0, "currency": "INR", "version": 7, "eta_minutes": None}})
+            if request.url.path == "/api/cart/items" and request.method == "POST" and token == "valid-a":
+                import json
+                body = json.loads(request.content)
+                if not conversational_mode:
+                    mutation_calls["cart_add"] = mutation_calls.get("cart_add", 0) + 1
+                    if body["dish_id"] == "D9999":
+                        return httpx.Response(409, json={"error": {"code": "CART_VERSION_CONFLICT", "message": "Cart changed since it was read."}})
+                    return httpx.Response(200, json={"cart": {"restaurant": {"id": "R001", "name": "Injected Bistro"}, "items": [{"dish_id": body["dish_id"], "name": "Safe Idli", "quantity": body["quantity"], "unit_price": 1200, "line_total": 1200 * body["quantity"]}], "total": 1200 * body["quantity"], "currency": "INR", "version": 8, "eta_minutes": 14}})
+                mutation_calls["conversational_add"] = mutation_calls.get("conversational_add", 0) + 1
+                item_name = "Dum Biryani Special" if body["dish_id"] == "D1002" else "Dum Biryani"
+                item_price = 310 if body["dish_id"] == "D1002" else 250
+                current = next((item for item in conversational_cart["items"] if item["dish_id"] == body["dish_id"]), None)
+                if current:
+                    current["quantity"] += body["quantity"]
+                    current["line_total"] = current["quantity"] * current["unit_price"]
+                else:
+                    current = {"dish_id": body["dish_id"], "name": item_name, "quantity": body["quantity"], "unit_price": item_price, "line_total": item_price * body["quantity"]}
+                    conversational_cart["items"].append(current)
+                conversational_cart.update({"restaurant": {"id": "R001", "name": "Pune Kitchen"}, "total": sum(item["line_total"] for item in conversational_cart["items"]), "version": conversational_cart["version"] + 1, "eta_minutes": 27})
+                return httpx.Response(200, json={"cart": conversational_cart})
+            if conversational_mode and token == "valid-a" and request.method == "PATCH" and request.url.path.startswith("/api/cart/items/"):
+                import json
+                body = json.loads(request.content)
+                dish_id = request.url.path.rsplit("/", 1)[-1]
+                item = next(item for item in conversational_cart["items"] if item["dish_id"] == dish_id)
+                item["quantity"] = body["quantity"]
+                item["line_total"] = item["unit_price"] * item["quantity"]
+                conversational_cart["total"] = sum(row["line_total"] for row in conversational_cart["items"])
+                conversational_cart["version"] += 1
+                mutation_calls["quantity"] = mutation_calls.get("quantity", 0) + 1
+                return httpx.Response(200, json={"cart": conversational_cart})
+            if conversational_mode and token == "valid-a" and request.method == "DELETE" and request.url.path.startswith("/api/cart/items/"):
+                dish_id = request.url.path.rsplit("/", 1)[-1]
+                conversational_cart["items"] = [item for item in conversational_cart["items"] if item["dish_id"] != dish_id]
+                conversational_cart["total"] = sum(item["line_total"] for item in conversational_cart["items"])
+                conversational_cart["version"] += 1
+                mutation_calls["remove"] = mutation_calls.get("remove", 0) + 1
+                return httpx.Response(200, json={"cart": conversational_cart})
+            if conversational_mode and token == "valid-a" and request.method == "DELETE" and request.url.path == "/api/cart":
+                conversational_cart.update({"restaurant": None, "items": [], "total": 0, "version": conversational_cart["version"] + 1, "eta_minutes": None})
+                mutation_calls["clear"] = mutation_calls.get("clear", 0) + 1
+                return httpx.Response(200, json={"cart": conversational_cart})
             if request.url.path == "/api/restaurants" and token == "valid-a":
                 if request.url.params.get("name") == "NoMatch":
                     return httpx.Response(200, json={"items": [], "page": 1, "limit": 20, "total": 0, "pages": 0})
@@ -74,28 +130,6 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                         "_id": "private", "createdAt": "private",
                     }],
                 })
-            if request.url.path == "/api/cart" and request.method == "GET" and token == "valid-a":
-                return httpx.Response(200, json={"cart": {
-                    "restaurant": None, "items": [], "total": 0, "currency": "INR",
-                    "version": 7, "eta_minutes": None,
-                }})
-            if request.url.path == "/api/cart/items" and request.method == "POST" and token == "valid-a":
-                mutation_calls["cart_add"] = mutation_calls.get("cart_add", 0) + 1
-                body = request.content.decode()
-                import json
-                add_body = json.loads(body)
-                if add_body["dish_id"] == "D9999":
-                    return httpx.Response(409, json={"error": {
-                        "code": "CART_VERSION_CONFLICT", "message": "Cart changed since it was read."
-                    }})
-                return httpx.Response(200, json={"cart": {
-                    "restaurant": {"id": "R001", "name": "Injected Bistro"},
-                    "items": [{"dish_id": add_body["dish_id"], "name": "Safe Idli",
-                               "quantity": add_body["quantity"], "unit_price": 1200,
-                               "line_total": 1200 * add_body["quantity"]}],
-                    "total": 1200 * add_body["quantity"], "currency": "INR",
-                    "version": 8, "eta_minutes": 14,
-                }})
             if request.url.path == "/api/orders/preview" and request.method == "POST" and token == "valid-a":
                 mutation_calls["preview"] = mutation_calls.get("preview", 0) + 1
                 return httpx.Response(200, json={"preview": {
@@ -313,6 +347,8 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                         assert "search_restaurants" in provider.tool_names
                     assert waits == [65]
 
+
+
                 async with httpx.AsyncClient(
                     headers={"Authorization": "Bearer valid-a"}
                 ) as mcp_http:
@@ -329,6 +365,7 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                     "place_order", "track_order", "cancel_order",
                 }.issubset({tool.name for tool in tools.tools})
                 expected_inputs = {
+                    "search_dishes": {"query", "original_query", "city", "max_price", "meal_period", "limit", "offset", "sort"},
                     "search_restaurants": {"name", "city", "cuisine", "dietary_preference", "price_band", "min_rating", "availability", "max_distance_km", "max_eta_minutes", "sort", "page", "limit"},
                     "get_menu": {"restaurant_id", "veg_type", "jain", "allergens", "min_price", "max_price", "min_rating", "page", "limit"},
                     "add_to_cart": {"dish_id", "quantity"},
@@ -340,10 +377,12 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                     "cancel_order": {"order_id"},
                     "update_cart_quantity": {"dish_id", "quantity"},
                     "remove_cart_item": {"dish_id"},
+                    "clear_cart": set(),
                     "replace_cart_item": {"old_dish_id", "new_dish_id", "quantity"},
                     "list_orders": set(),
                 }
                 expected_outputs = {
+                    "search_dishes": {"query", "city", "max_price", "matches", "alternatives", "total", "complete", "offset", "message", "error"},
                     "search_restaurants": {"restaurants", "page", "limit", "total", "pages", "message", "error"},
                     "get_menu": {"restaurant", "dishes", "page", "limit", "total", "pages", "message", "error"},
                     "add_to_cart": {"cart", "message", "error"},
@@ -355,6 +394,7 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                     "cancel_order": {"order_id", "restaurant", "items", "total", "currency", "status", "eta_minutes", "cancelled", "cancellation_eligible", "status_history", "error"},
                     "update_cart_quantity": {"cart", "message", "error"},
                     "remove_cart_item": {"cart", "message", "error"},
+                    "clear_cart": {"cart", "message", "error"},
                     "replace_cart_item": {"cart", "message", "error"},
                     "list_orders": {"orders", "error"},
                 }
@@ -537,6 +577,123 @@ def test_real_mcp_client_auth_errors_health_and_tool_discovery(monkeypatch) -> N
                 assert search_request.url.params["cuisine"] == "South Indian"
                 menu_request = next(req for req in backend_requests if req.url.path == "/api/restaurants/R001/menu")
                 assert menu_request.headers["authorization"] == "Bearer valid-a"
+
+                # Exercise pending selection through the graph and the same real MCP server.
+                conversational_mode = True
+                class NoModel:
+                    def bind_tools(self, _tools): return self
+                    async def ainvoke(self, _messages): raise AssertionError("Deterministic selection must not call the model.")
+                cart_checkpoint = InMemorySaver()
+                cart_mcp = MCPToolClient(f"http://127.0.0.1:{port}/mcp", timeout_seconds=5)
+                cart_manager = ConversationManager(
+                    graph_module.build_graph(NoModel(), mcp_client=cart_mcp, checkpointer=cart_checkpoint),
+                    cart_checkpoint,
+                )
+                async with MCPToolClient.authenticated_as("valid-a"):
+                    first = await cart_manager.turn(authenticated_owner_id="user-a", text="Add Dum Biryani to my cart")
+                    assert [item["dish_id"] for item in first.context["pending_cart_operation"]["candidates"]] == ["D1001", "D1002"]
+                    ambiguous = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Add one to my cart")
+                    assert "Which option" in ambiguous.response
+                    assert ambiguous.context["pending_cart_operation"]["status"] == "awaiting_selection"
+                    added = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Add option 2")
+                async with MCPToolClient.authenticated_as("valid-a"):
+                    assert added.metrics["tool_names"] == ["add_to_cart", "view_cart"]
+                    assert added.cart_snapshot["items"][0]["dish_id"] == "D1002"
+                    assert added.cart_snapshot["items"][0]["quantity"] == 1
+                    assert mutation_calls["conversational_add"] == 1
+
+                    inspected = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Show my cart")
+                    assert "Dum Biryani Special: 1 x " in inspected.response
+                    assert "Total: " in inspected.response
+                    assert inspected.metrics["model_calls"] == 0
+                    assert "view_cart" in inspected.metrics["tool_names"]
+
+                    quantity = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Make its quantity 2")
+                    assert quantity.cart_snapshot["items"][0]["quantity"] == 2
+                    assert "update_cart_quantity" in quantity.metrics["tool_names"]
+                    assert mutation_calls["quantity"] == 1
+                    incremented = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Increase it by one")
+                    assert incremented.cart_snapshot["items"][0]["quantity"] == 3
+                    assert "update_cart_quantity" in incremented.metrics["tool_names"]
+                    assert "Added 1 more. Quantity is now 3. Line total:" in incremented.response
+                    incremented_again = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Add one more")
+                    assert incremented_again.cart_snapshot["items"][0]["quantity"] == 4
+                    assert incremented_again.metrics["tool_names"].count("update_cart_quantity") == 1
+                    assert mutation_calls["quantity"] == 3
+                    hinglish_quantity = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Iski quantity 2 karo")
+                    assert hinglish_quantity.cart_snapshot["items"][0]["quantity"] == 2
+                    assert "update_cart_quantity" in hinglish_quantity.metrics["tool_names"]
+
+                    removed = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Remove this item")
+                    assert removed.cart_snapshot["items"] == []
+                    assert "remove_cart_item" in removed.metrics["tool_names"]
+                    assert mutation_calls["remove"] == 1
+                    empty = await cart_manager.turn(authenticated_owner_id="user-a", conversation_id=first.conversation_id, text="Show my cart")
+                    assert "empty" in empty.response.casefold()
+                    assert empty.metrics["model_calls"] == 0
+
+                    recommendation = await cart_manager.turn(
+                        authenticated_owner_id="user-a",
+                        text="\u092e\u0941\u091d\u0947 \u0916\u093e\u0928\u093e \u091a\u093e\u0939\u093f\u090f",
+                        response_language_hint="hi-IN",
+                    )
+                    assert [item["dish_id"] for item in recommendation.context["displayed_dish_refs"]] == ["D1001", "D1002"]
+                    hindi_added = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=recommendation.conversation_id,
+                        text="\u092a\u0939\u0932\u093e \u0935\u093e\u0932\u093e \u0915\u093e\u0930\u094d\u091f \u092e\u0947\u0902 \u091c\u094b\u0921\u093c \u0926\u094b\u0964",
+                        response_language_hint="hi-IN",
+                    )
+                    assert hindi_added.cart_snapshot["items"][0]["dish_id"] == "D1001"
+                    assert {"view_cart", "add_to_cart"}.issubset(set(hindi_added.metrics["tool_names"]))
+                    assert mutation_calls["conversational_add"] == 2
+
+                    combined_reference = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=recommendation.conversation_id,
+                        text="Add one more quantity of first option Dum Biryani",
+                        response_language_hint="en-IN",
+                    )
+                    assert combined_reference.cart_snapshot["items"][0]["quantity"] == 2
+                    assert "update_cart_quantity" in combined_reference.metrics["tool_names"]
+                    assert mutation_calls["quantity"] == 5
+
+                    second_hindi_item = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=recommendation.conversation_id,
+                        text="Add option 2 to my cart", response_language_hint="hi-IN",
+                    )
+                    assert {item["dish_id"] for item in second_hindi_item.cart_snapshot["items"]} == {"D1001", "D1002"}
+                    contextual_quantity = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=recommendation.conversation_id,
+                        text="Make its quantity 2", response_language_hint="hi-IN",
+                    )
+                    assert next(item for item in contextual_quantity.cart_snapshot["items"] if item["dish_id"] == "D1002")["quantity"] == 2
+                    assert "update_cart_quantity" in contextual_quantity.metrics["tool_names"]
+                    assert mutation_calls.get("quantity", 0) == 6
+                    selected_quantity = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=recommendation.conversation_id,
+                        text="Make first cart item's quantity 2", response_language_hint="hi-IN",
+                    )
+                    assert next(item for item in selected_quantity.cart_snapshot["items"] if item["dish_id"] == "D1001")["quantity"] == 2
+                    assert "update_cart_quantity" in selected_quantity.metrics["tool_names"]
+
+                    clear_again = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=recommendation.conversation_id,
+                        text="Remove everything from my cart",
+                    )
+                    assert clear_again.cart_snapshot["items"] == []
+                    assert "clear_cart" in clear_again.metrics["tool_names"]
+                    assert mutation_calls["clear"] == 1
+
+                    hinglish_recommendation = await cart_manager.turn(
+                        authenticated_owner_id="user-a", text="I am hungry I need something to eat",
+                        response_language_hint="hinglish",
+                    )
+                    hinglish_added = await cart_manager.turn(
+                        authenticated_owner_id="user-a", conversation_id=hinglish_recommendation.conversation_id,
+                        text="Pehla wala cart mein add karo", response_language_hint="hinglish",
+                    )
+                    assert hinglish_added.cart_snapshot["items"][0]["dish_id"] == "D1001"
+                    assert {"view_cart", "add_to_cart"}.issubset(set(hinglish_added.metrics["tool_names"]))
+                    assert mutation_calls["conversational_add"] == 4
             finally:
                 server.should_exit = True
                 await server_task

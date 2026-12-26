@@ -19,7 +19,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.types import Command, Overwrite
 
-from app.agent.graph import build_configured_graph
+from app.agent.graph import _is_contextual_followup, _localized_stop, build_configured_graph
+from app.agent.cart_operation import (
+    CartCandidate, PendingCartOperation, new_pending_operation, parse_cart_add_request,
+    parse_cart_operation_request, parse_selection_reply, validate_pending_operation,
+)
 from app.agent.history import extract_requested_quantities
 from app.config.settings import Settings
 
@@ -52,6 +56,25 @@ class ConversationPendingError(RuntimeError):
         self.kind = kind
 
 
+def _normalize_contextual_cart_transcript(text: str, displayed_refs: object) -> str:
+    """Repair a clear ordinal-to-cart transcript only when that option was displayed."""
+    if not isinstance(displayed_refs, list) or not displayed_refs:
+        return text
+    match = re.fullmatch(
+        r"\s*(?:and\s+)?(?P<ordinal>first|second|third|fourth|1st|2nd|3rd|4th|[1-4])\s+to\s+(?:my\s+)?(?:cart|card)\s*[.!?]*\s*",
+        text, re.IGNORECASE,
+    )
+    if not match:
+        return text
+    selected_index = {"first": 1, "1st": 1, "second": 2, "2nd": 2,
+                      "third": 3, "3rd": 3, "fourth": 4, "4th": 4}.get(match.group("ordinal").casefold())
+    if selected_index is None and match.group("ordinal").isdigit():
+        selected_index = int(match.group("ordinal"))
+    if selected_index is None or selected_index > len(displayed_refs):
+        return text
+    return f"Add {match.group('ordinal')} to my cart"
+
+
 @dataclass(frozen=True)
 class ConversationTurn:
     conversation_id: str
@@ -69,6 +92,7 @@ class ConversationTurn:
     cancellation_result: dict[str, Any] | None = None
     order_choices: list[dict[str, Any]] | None = None
     tracking_result: dict[str, Any] | None = None
+    order_history: list[dict[str, Any]] | None = None
 
 
 def owner_scoped_thread_id(owner_id: str, conversation_id: str) -> str:
@@ -85,12 +109,20 @@ def _active_interrupt(snapshot: Any, kind: str = "order_approval") -> dict[str, 
     return None
 
 
-def _preview_prompt(preview: dict[str, Any], stage: str) -> str:
+def _preview_prompt(preview: dict[str, Any], stage: str, language: str = "en-IN") -> str:
     items = preview.get("items", [])
     lines = [f"{item.get('quantity')} × {item.get('name')} — ₹{item.get('line_total')}" for item in items if isinstance(item, dict)]
     address = preview.get("address") or {}
     total = preview.get("total")
     eta = preview.get("eta_minutes")
+    if language == "hi-IN":
+        if stage == "high_value":
+            return "₹2,000 से अधिक के इस ऑर्डर के लिए अलग से मंज़ूरी दें: " + "; ".join(lines) + f"। कुल ₹{total}; अनुमानित डिलीवरी {eta} मिनट।"
+        return "ऑर्डर प्रीव्यू: " + "; ".join(lines) + f"। कुल ₹{total}; अनुमानित डिलीवरी {eta} मिनट। इस प्रीव्यू को मंज़ूर या अस्वीकार करें।"
+    if language == "hinglish":
+        if stage == "high_value":
+            return "₹2,000 se zyada ke is order ke liye alag approval dein: " + "; ".join(lines) + f". Total ₹{total}; ETA {eta} minutes."
+        return "Order preview: " + "; ".join(lines) + f". Total ₹{total}; ETA {eta} minutes. Is preview ko approve ya reject karein."
     if stage == "high_value":
         return (f"Please separately approve this order above ₹2,000: " + "; ".join(lines) +
                 f". Total ₹{total}; deliver to "
@@ -101,7 +133,17 @@ def _preview_prompt(preview: dict[str, Any], stage: str) -> str:
                else "Approve this exact preview or reject it."))
 
 
-def _approval_message(status: str) -> str:
+def _approval_message(status: str, language: str = "en-IN") -> str:
+    messages = {
+        "hi-IN": {"placed": "ऑर्डर सफलतापूर्वक भेज दिया गया।", "rejected": "ऑर्डर प्रीव्यू अस्वीकार हुआ। कोई ऑर्डर नहीं भेजा गया।",
+                  "expired": "यह प्रीव्यू समाप्त या पुराना हो गया। नया प्रीव्यू देखें।", "stale": "कार्ट या प्रोफ़ाइल बदल गई। नया प्रीव्यू माँगें।",
+                  "failed": "ऑर्डर नहीं भेजा जा सका। कार्ट और प्रीव्यू जाँचें।", "invalid": "मंज़ूरी मान्य नहीं थी। कोई ऑर्डर नहीं भेजा गया।"},
+        "hinglish": {"placed": "Order successfully place ho gaya.", "rejected": "Order preview reject hua. Koi order place nahi hua.",
+                     "expired": "Preview expire ya stale ho gaya. Naya preview dekhein.", "stale": "Cart ya profile change hui. Naya preview maangein.",
+                     "failed": "Order place nahi ho saka. Cart aur preview check karein.", "invalid": "Approval valid nahi tha. Koi order place nahi hua."},
+    }
+    if status in messages.get(language, {}):
+        return messages[language][status]
     return {
         "placed": "The order was placed successfully.",
         "rejected": "The order preview was rejected. Nothing was placed.",
@@ -112,21 +154,39 @@ def _approval_message(status: str) -> str:
     }.get(status, "The approval could not be completed safely.")
 
 
-def _order_choices_prompt(choices: list[dict[str, Any]]) -> str:
+def _order_choices_prompt(choices: list[dict[str, Any]], language: str = "en-IN") -> str:
     lines = [f"{item.get('order_id')} — {item.get('restaurant', {}).get('name', 'order')} — {item.get('status')} — ₹{item.get('total')}"
              for item in choices if isinstance(item, dict)]
+    if language == "hi-IN":
+        return "कई ऑर्डर मिले। किसका स्टेटस देखना है? ऑर्डर ID भेजें: " + "; ".join(lines)
+    if language == "hinglish":
+        return "Multiple orders mile. Kaunsa track karna hai? Order ID bhejein: " + "; ".join(lines)
     return "I found multiple orders. Which one should I track? Please reply with an order ID: " + "; ".join(lines)
 
 
-def _cancellation_prompt(order: dict[str, Any]) -> str:
+def _cancellation_prompt(order: dict[str, Any], language: str = "en-IN") -> str:
     restaurant = order.get("restaurant") or {}
     items = "; ".join(f"{item.get('quantity')} × {item.get('name')}" for item in order.get("items", []) if isinstance(item, dict))
+    if language == "hi-IN":
+        return f"क्या आप {restaurant.get('name')} का ऑर्डर {order.get('order_id')} रद्द करना चाहते हैं? जवाब में मंज़ूर या अस्वीकार लिखें। डिलीवरी स्थिति सिम्युलेटेड है।"
+    if language == "hinglish":
+        return f"Kya aap {restaurant.get('name')} ka order {order.get('order_id')} cancel karna chahte hain? Approve ya reject likhein. Delivery status simulated hai."
     return (f"Do you want me to cancel order {order.get('order_id')} from {restaurant.get('name')} "
             f"({items}, total ₹{order.get('total')}, status {order.get('status')})? "
             "Reply approve or reject. Delivery status is simulated.")
 
 
-def _cancellation_message(status: str) -> str:
+def _cancellation_message(status: str, language: str = "en-IN") -> str:
+    messages = {
+        "hi-IN": {"cancelled": "ऑर्डर रद्द कर दिया गया।", "rejected": "रद्द करने का अनुरोध अस्वीकार हुआ। ऑर्डर नहीं बदला।",
+                  "not_allowed": "अब यह ऑर्डर रद्द नहीं किया जा सकता।", "failed": "ऑर्डर रद्द नहीं हुआ। वर्तमान स्थिति जाँचें।",
+                  "invalid": "रद्द करने की पुष्टि मान्य नहीं थी। ऑर्डर नहीं बदला।"},
+        "hinglish": {"cancelled": "Order cancel ho gaya.", "rejected": "Cancellation reject hua. Order change nahi hua.",
+                     "not_allowed": "Ab ye order cancel nahi ho sakta.", "failed": "Order cancel nahi hua. Current status check karein.",
+                     "invalid": "Cancellation confirmation valid nahi tha. Order change nahi hua."},
+    }
+    if status in messages.get(language, {}):
+        return messages[language][status]
     return {
         "cancelled": "The order was cancelled.",
         "rejected": "Cancellation rejected. The order was not changed.",
@@ -350,7 +410,7 @@ class ConversationManager:
 
     async def turn(self, *, authenticated_owner_id: str, text: str, conversation_id: str | None = None,
                    event_callback: Any | None = None, personalization_summary: str = "",
-                   response_language_hint: str = "en-IN") -> ConversationTurn:
+                   response_language_hint: str = "en-IN", profile_context: dict | None = None) -> ConversationTurn:
         owner_id = authenticated_owner_id.strip()
         if not owner_id or len(owner_id) > 128:
             raise ValueError("An authenticated owner ID is required.")
@@ -383,10 +443,22 @@ class ConversationManager:
             "owner_id": owner_id,
             "conversation_id": conversation_id,
             "personalization_summary": personalization_summary[:1200],
-            "response_language_hint": "hi-IN" if response_language_hint == "hi-IN" else "en-IN",
+            "response_language_hint": response_language_hint if response_language_hint in {"hi-IN", "hinglish"} else "en-IN",
+            "profile_context": {key: value for key, value in (profile_context or {}).items()
+                                if key in {"city", "diet", "allergens", "budget"}},
             "messages": [current_user_message],
             "current_user_message_id": current_user_message.id,
             "cart_verified_this_turn": False,
+            "verified_dishes_this_turn": [],
+            "dish_search_complete_this_turn": False,
+            "dish_search_total_this_turn": -1,
+            "dish_search_offset_this_turn": 0,
+            "dish_search_alternatives_this_turn": [],
+            "dish_search_message_this_turn": None,
+            "dish_search_meal_period_this_turn": None,
+            "empty_cart_this_turn": False,
+            "cart_operation_result": None,
+            "cart_operation_target": None,
             # These counters describe this turn only; the messages/context persist across turns.
             "model_iterations": 0,
             "tool_calls": 0,
@@ -399,11 +471,22 @@ class ConversationManager:
             "placed_order": None,
             "cancellation_result": None,
             "tracking_result": None,
+            "order_history_result": None,
             "request_started_at": now,
             "metrics": metrics,
         }
         if is_new:
-            graph_input.update({"conversation_context": {"requested_quantities": extract_requested_quantities(redact_sensitive_text(text))},
+            context = {"requested_quantities": extract_requested_quantities(redact_sensitive_text(text))}
+            operation_request = parse_cart_operation_request(redact_sensitive_text(text))
+            add_request = parse_cart_add_request(redact_sensitive_text(text))
+            if operation_request is not None:
+                operation = PendingCartOperation.model_validate(new_pending_operation(operation_request))
+                if operation_request.operation == "add_to_cart" and not operation_request.dish_query:
+                    operation = operation.model_copy(update={
+                        "status": "awaiting_selection", "clarification_type": "dish_or_variant",
+                    })
+                context["pending_cart_operation"] = operation.model_dump(mode="json")
+            graph_input.update({"conversation_context": context,
                                 "conversation_summary": "",
                                 "pending_confirmation": None})
         async with self._lock(owner_id, conversation_id):
@@ -414,6 +497,150 @@ class ConversationManager:
                 current = await self.graph.aget_state(self._config(owner_id, conversation_id))
                 context = dict(current.values.get("conversation_context", {}))
                 context["requested_quantities"] = extract_requested_quantities(redact_sensitive_text(text))
+                safe_text = redact_sensitive_text(text)
+                safe_text = _normalize_contextual_cart_transcript(safe_text, context.get("displayed_dish_refs", []))
+                pending_operation = validate_pending_operation(context.get("pending_cart_operation"))
+                if context.get("pending_cart_operation") and pending_operation is None:
+                    context.pop("pending_cart_operation", None)
+                add_request = parse_cart_add_request(safe_text)
+                operation_request = parse_cart_operation_request(safe_text)
+
+                def candidate_refs_from_context() -> list[CartCandidate]:
+                    refs = context.get("displayed_dish_refs")
+                    if not isinstance(refs, list) or not refs:
+                        refs = context.get("selected_dish_refs", [])
+                    # For model-generated clarifications on old checkpoints, only
+                    # retain candidates whose canonical IDs appeared in the last
+                    # assistant question. Unmentioned candidates are not options.
+                    previous_messages = current.values.get("messages", [])
+                    last_assistant = next((item.content for item in reversed(previous_messages)
+                                           if isinstance(item, AIMessage) and isinstance(item.content, str)), "")
+                    if last_assistant and not context.get("displayed_dish_refs"):
+                        mentioned = set(re.findall(r"\bD\d{4}\b", last_assistant, re.IGNORECASE))
+                        if mentioned:
+                            refs = [item for item in refs if isinstance(item, dict)
+                                    and str(item.get("dish_id", "")).upper() in {value.upper() for value in mentioned}]
+                    candidates = []
+                    for item in refs[:5] if isinstance(refs, list) else []:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            candidates.append(CartCandidate(
+                                option=len(candidates) + 1, dish_id=item["dish_id"],
+                                restaurant_id=item["restaurant_id"], name=item["name"],
+                                restaurant=item.get("restaurant") or item.get("restaurant_name") or "Restaurant",
+                                price=item["price"], dietary_type=item.get("dietary_type"),
+                                jain_friendly=item.get("jain_friendly"), allergens=item.get("allergens", []),
+                            ))
+                        except Exception:
+                            continue
+                    return candidates
+
+                preserve_references = False
+                if pending_operation is not None:
+                    selected, quantity, recognized = parse_selection_reply(safe_text, pending_operation)
+                    if selected is not None:
+                        pending_operation = pending_operation.model_copy(update={
+                            "status": "ready", "selected_dish_id": selected.dish_id,
+                            "requested_quantity": quantity,
+                        })
+                        context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                        preserve_references = True
+                    elif recognized:
+                        pending_operation = pending_operation.model_copy(update={
+                            "status": "awaiting_selection", "requested_quantity": quantity,
+                        })
+                        context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                        preserve_references = True
+                    elif add_request and add_request.dish_query:
+                        pending_operation = PendingCartOperation.model_validate(
+                            new_pending_operation(add_request)
+                        )
+                        context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                    else:
+                        retry_request = bool(re.search(r"\b(?:retry|try again|go ahead|continue)\b", safe_text, re.I))
+                        if retry_request and pending_operation.status in {"resolving", "ready"}:
+                            context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                            preserve_references = True
+                        elif add_request is not None and add_request.dish_query is None:
+                            pending_operation = pending_operation.model_copy(update={
+                                "status": "awaiting_selection", "requested_quantity": quantity,
+                            })
+                            context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                            preserve_references = True
+                        else:
+                            context.pop("pending_cart_operation", None)
+                elif operation_request is not None and operation_request.operation != "add_to_cart":
+                    pending_operation = PendingCartOperation.model_validate(new_pending_operation(operation_request))
+                    if operation_request.selection_reference:
+                        candidates = candidate_refs_from_context()
+                        if candidates:
+                            option_operation = pending_operation.model_copy(update={
+                                "status": "awaiting_selection", "candidates": candidates,
+                            })
+                            selected, _, recognized = parse_selection_reply(
+                                f"add {operation_request.selection_reference}", option_operation
+                            )
+                            named = (operation_request.item_reference or "").casefold().strip()
+                            if selected and (not named or named in selected.name.casefold() or
+                                             selected.name.casefold() in named or selected.dish_id.casefold() == named):
+                                pending_operation = pending_operation.model_copy(update={
+                                    "selected_dish_id": selected.dish_id, "status": "ready",
+                                    "item_reference": selected.dish_id,
+                                })
+                            elif recognized:
+                                pending_operation = pending_operation.model_copy(update={
+                                    "status": "awaiting_selection", "clarification_type": "cart_item",
+                                    "candidates": candidates,
+                                })
+                    elif operation_request.operation in {"increment_quantity", "set_quantity"} and (
+                            not operation_request.item_reference or
+                            operation_request.item_reference.casefold().strip(" .!?'\"") in {"it", "its", "this", "that", "this item"}):
+                        last_item = context.get("last_cart_item_ref")
+                        if isinstance(last_item, dict) and re.fullmatch(r"D\d{4}", str(last_item.get("dish_id", ""))):
+                            pending_operation = pending_operation.model_copy(update={
+                                "selected_dish_id": last_item["dish_id"],
+                                "item_reference": last_item["dish_id"],
+                                "status": "ready",
+                            })
+                    context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                    preserve_references = True
+                elif add_request is not None:
+                    visible_candidates = candidate_refs_from_context() if add_request.selection_reference else []
+                    if visible_candidates:
+                        pending_operation = PendingCartOperation.model_validate(new_pending_operation(add_request))
+                        pending_operation = pending_operation.model_copy(update={
+                            "candidates": visible_candidates,
+                            "status": "awaiting_selection",
+                            "clarification_type": "dish_or_variant",
+                        })
+                        selected, quantity, recognized = parse_selection_reply(safe_text, pending_operation)
+                        if selected is not None:
+                            pending_operation = pending_operation.model_copy(update={
+                                "status": "ready", "selected_dish_id": selected.dish_id,
+                                "requested_quantity": quantity,
+                            })
+                        elif recognized:
+                            pending_operation = pending_operation.model_copy(update={"requested_quantity": quantity})
+                        context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                        preserve_references = True
+                    elif add_request.dish_query:
+                        pending_operation = PendingCartOperation.model_validate(new_pending_operation(add_request))
+                        context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+                    else:
+                        pending_operation = PendingCartOperation.model_validate(new_pending_operation(add_request))
+                        pending_operation = pending_operation.model_copy(update={
+                            "status": "awaiting_selection", "clarification_type": "dish_or_variant",
+                        })
+                        context["pending_cart_operation"] = pending_operation.model_dump(mode="json")
+
+                # Do not let a prior discovery result silently constrain a new independent request.
+                # Cart references are refreshed by view_cart and separately required this turn for edits.
+                if not preserve_references and not (add_request and add_request.selection_reference) and not _is_contextual_followup(safe_text):
+                    for key in ("selected_restaurant_ids", "last_restaurant_id", "selected_dish_ids",
+                                "selected_restaurant_refs", "selected_dish_refs", "displayed_dish_refs",
+                                "ambiguous_dish_candidates", "dish_search_context"):
+                        context.pop(key, None)
                 graph_input["conversation_context"] = context
                 pending = current.values.get("pending_confirmation")
                 if pending and _active_interrupt(current):
@@ -443,9 +670,10 @@ class ConversationManager:
 
                 class SafeExecutionEvents(AsyncCallbackHandler):
                     _labels = {
+                        "search_dishes": "Searching dishes",
                         "search_restaurants": "Searching restaurants", "get_menu": "Checking menu",
                         "add_to_cart": "Updating cart", "add_items_to_cart": "Updating cart",
-                        "update_cart_quantity": "Updating cart", "remove_cart_item": "Updating cart",
+                        "update_cart_quantity": "Updating cart", "remove_cart_item": "Updating cart", "clear_cart": "Clearing cart",
                         "replace_cart_item": "Updating cart", "view_cart": "Checking cart",
                         "preview_order": "Preparing order preview", "list_orders": "Checking orders",
                         "track_order": "Checking order status",
@@ -472,12 +700,19 @@ class ConversationManager:
                                                                  "duration_ms": round((time.perf_counter() - began) * 1000),
                                                                  "success": True})
 
+                    async def on_llm_end(self, _output, *, run_id, **kwargs):
+                        # BaseChatModel and chat-provider implementations dispatch different end hooks.
+                        await self.on_chat_model_end(_output, run_id=run_id, **kwargs)
+
                     async def on_chat_model_error(self, _error, *, run_id, **kwargs):
                         began = self.models.pop(str(run_id), None)
                         if began is not None:
                             await self.emit("model_failed", {"event_id": str(run_id),
                                                               "duration_ms": round((time.perf_counter() - began) * 1000),
                                                               "success": False})
+
+                    async def on_llm_error(self, error, *, run_id, **kwargs):
+                        await self.on_chat_model_error(error, run_id=run_id, **kwargs)
 
                     async def on_tool_start(self, serialized, _input_str, *, run_id, name=None, **kwargs):
                         tool_name = name or (serialized or {}).get("name", "")
@@ -520,35 +755,36 @@ class ConversationManager:
             finally:
                 await self._activity_end(activity_thread_id, activity_pending)
         pending = snapshot.values.get("pending_confirmation")
+        response_language = snapshot.values.get("response_language_hint", "en-IN")
         active = _active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation")
         if active and pending:
-            response = _preview_prompt(pending.get("preview", {}), active.get("stage", "primary"))
+            response = _preview_prompt(pending.get("preview", {}), active.get("stage", "primary"), response_language)
             status = "pending_approval"
         elif active and snapshot.values.get("pending_cancellation"):
             pending_cancel = snapshot.values["pending_cancellation"]
-            response = _cancellation_prompt(pending_cancel.get("order", {}))
+            response = _cancellation_prompt(pending_cancel.get("order", {}), response_language)
             status = "pending_cancellation"
         else:
             response = next((message.content for message in reversed(result.get("messages", []))
                              if isinstance(message, AIMessage) and isinstance(message.content, str)), "")
             status = "error" if result.get("failure_code") else result.get("approval_status") or "ready"
             if result.get("stop_reason") == "ambiguous_order":
-                response = _order_choices_prompt(snapshot.values.get("order_choices", []))
+                response = _order_choices_prompt(snapshot.values.get("order_choices", []), response_language)
                 status = "ambiguous_order"
             elif result.get("stop_reason") == "order_choice_needed":
-                response = "Which order should I use? Please provide its order ID."
+                response = _localized_stop("order_choice_needed", response_language)
                 status = "ambiguous_order"
             elif result.get("stop_reason") == "no_orders":
-                response = "I couldn't find an order in your account."
+                response = _localized_stop("no_orders", response_language)
                 status = "ready"
             elif result.get("cancellation_status"):
                 status = result["cancellation_status"]
-                response = _cancellation_message(status)
+                response = _cancellation_message(status, response_language)
         final_message = next((message for message in reversed(result.get("messages", []))
                               if isinstance(message, AIMessage)), None)
         known_tool_names = {
-            "search_restaurants", "get_menu", "add_to_cart", "add_items_to_cart", "view_cart",
-            "update_cart_quantity", "remove_cart_item", "replace_cart_item", "preview_order",
+            "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "add_items_to_cart", "view_cart",
+            "update_cart_quantity", "remove_cart_item", "clear_cart", "replace_cart_item", "preview_order",
             "place_order", "track_order", "list_orders", "cancel_order",
         }
         turn_messages = result.get("messages", [])
@@ -577,6 +813,7 @@ class ConversationManager:
             cancellation_result=snapshot.values.get("cancellation_result"),
             order_choices=snapshot.values.get("order_choices"),
             tracking_result=snapshot.values.get("tracking_result"),
+            order_history=snapshot.values.get("order_history_result"),
         )
 
     async def resume_approval(self, *, authenticated_owner_id: str, conversation_id: str,
@@ -623,12 +860,13 @@ class ConversationManager:
                     next_stage = following_interrupt.get("stage")
                     return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
                             "status": "pending_approval", "approval_stage": next_stage,
-                            "assistant_message": _preview_prompt(pending.get("preview", {}), next_stage),
+                            "assistant_message": _preview_prompt(pending.get("preview", {}), next_stage,
+                                                                   final.values.get("response_language_hint", "en-IN")),
                             "preview": pending.get("preview", {})}
                 values = final.values
                 status = values.get("approval_status", "failed")
                 return {"conversation_id": canonical_id, "pending_preview_id": pending_preview_id,
-                        "status": status, "assistant_message": _approval_message(status),
+                        "status": status, "assistant_message": _approval_message(status, values.get("response_language_hint", "en-IN")),
                         "order": values.get("placed_order"), "error_code": values.get("failure_code")}
             finally:
                 await self._activity_end(thread_id, remains_pending)
@@ -661,7 +899,7 @@ class ConversationManager:
                 values = final.values
                 status = values.get("cancellation_status", "failed")
                 return {"conversation_id": canonical_id, "order_id": order_id, "status": status,
-                        "assistant_message": _cancellation_message(status),
+                        "assistant_message": _cancellation_message(status, values.get("response_language_hint", "en-IN")),
                         "cancellation": values.get("cancellation_result"),
                         "error_code": values.get("failure_code")}
             finally:
@@ -690,9 +928,10 @@ class ConversationManager:
         pending = snapshot.values.get("pending_confirmation")
         active = _active_interrupt(snapshot) or _active_interrupt(snapshot, "order_cancellation")
         pending_cancel = snapshot.values.get("pending_cancellation")
+        response_language = snapshot.values.get("response_language_hint", "en-IN")
         return {"conversation_id": canonical_id, "messages": messages,
-                "assistant_message": (_preview_prompt(pending.get("preview", {}), active.get("stage", "primary"))
-                                      if pending and active else _cancellation_prompt(pending_cancel.get("order", {}))
+                "assistant_message": (_preview_prompt(pending.get("preview", {}), active.get("stage", "primary"), response_language)
+                                      if pending and active else _cancellation_prompt(pending_cancel.get("order", {}), response_language)
                                       if pending_cancel and active and active.get("kind") == "order_cancellation"
                                       else assistants[-1] if assistants else ""),
                 "status": ("pending_approval" if pending and active else "pending_cancellation"

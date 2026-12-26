@@ -2,6 +2,7 @@ import { createHttpClient } from './httpClient.js';
 import { setSessionExpiredHandler } from './commerceApi.js';
 
 const baseUrl = import.meta.env?.VITE_AI_API_BASE_URL || '/ai';
+export const STREAM_REQUEST_TIMEOUT_MS = 8 * 60 * 1000;
 const rawRequest = createHttpClient(baseUrl);
 const request = async (...args) => {
   try { return await rawRequest(...args); }
@@ -30,12 +31,16 @@ export function buildStreamRequestPayload(message, requestId, personalizationEna
   return payload;
 }
 
-export async function streamConversation({ conversationId, message, token, requestId = crypto.randomUUID(), personalizationEnabled = true, responseLanguage = 'en-IN', onEvent }) {
+export async function streamConversation({ conversationId, message, token, requestId = crypto.randomUUID(), personalizationEnabled = true, responseLanguage = 'en-IN', onEvent, timeoutMs = STREAM_REQUEST_TIMEOUT_MS }) {
   const path = conversationId
     ? `/api/conversations/${encodeURIComponent(conversationId)}/messages/stream`
     : '/api/conversations/stream';
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  let reader;
+  try {
   const response = await fetch(`${baseUrl}${path}`, {
-    method: 'POST',
+    method: 'POST', signal: controller.signal,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream', 'X-Genie-Response-Language': responseLanguage },
     body: JSON.stringify(buildStreamRequestPayload(message, requestId, personalizationEnabled)),
   });
@@ -49,10 +54,11 @@ export async function streamConversation({ conversationId, message, token, reque
     throw error;
   }
   if (!response.body) throw new Error('Streaming is not available in this browser.');
-  const reader = response.body.getReader();
+  reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let result = null;
+  let finalReceived = false;
   let terminalError = null;
   const dispatch = (block) => {
     let event = 'message';
@@ -65,7 +71,7 @@ export async function streamConversation({ conversationId, message, token, reque
     let parsed;
     try { parsed = JSON.parse(data.join('\n')); } catch { return; }
     onEvent?.(event, parsed);
-    if (event === 'final_response') result = parsed.result;
+    if (event === 'final_response') { result = parsed.result; finalReceived = true; }
     if (event === 'error') {
       terminalError = new Error(parsed.message || 'Genie could not complete this request safely.');
       terminalError.code = parsed.code;
@@ -78,11 +84,29 @@ export async function streamConversation({ conversationId, message, token, reque
     const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() || '';
     blocks.forEach(dispatch);
-    if (done) break;
+    if (finalReceived) {
+      await reader.cancel();
+      return result;
+    }
+    if (done) {
+      if (buffer.trim()) dispatch(buffer);
+      break;
+    }
   }
   if (!result && terminalError) throw terminalError;
   if (!result) throw new Error('Genie stream ended before a final response. Reconnect with the same request ID to retrieve the result.');
   return result;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      const timeout = new Error('Genie took too long to finish. Check the current cart before retrying.');
+      timeout.code = 'STREAM_TIMEOUT';
+      throw timeout;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    reader?.releaseLock();
+  }
 }
 
 export const aiApi = createAiApi(request);

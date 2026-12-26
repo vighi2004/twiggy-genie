@@ -10,6 +10,7 @@ import { commerceApi } from '../services/commerceApi.js';
 import { formatRupees } from '../utils/format.js';
 import { isPersonalizationEnabled, setPersonalizationEnabled } from '../utils/personalization.js';
 import HomeHeroCarousel from '../components/HomeHeroCarousel.jsx';
+import RepresentativeCuisineImage from '../components/RepresentativeCuisineImage.jsx';
 
 const notes = [
   { icon: ShieldCheck, title: 'Your choices come first', body: 'Food preferences and dietary needs stay part of every decision.' },
@@ -76,8 +77,9 @@ export function MealPeriodRecommendations({ data, isPending = false, isError = f
       {isPending && <p className="mt-2 text-sm text-[var(--ink-muted)]">Checking open menus that fit your preferencesâ€¦</p>}
       {isError && <p className="mt-2 text-sm text-[var(--ink-muted)]">Meal picks are unavailable right now. Genie can still search the current catalog.</p>}
       {!isPending && !isError && data?.picks?.length > 0 && <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        {data.picks.map((pick) => <article key={pick.dish_id} className="rounded-2xl border border-[var(--line)] bg-white p-4">
-          <div className="flex items-start justify-between gap-3"><div><h3 className="font-bold text-[var(--green)]">{pick.name}</h3><p className="mt-1 text-xs text-[var(--ink-muted)]">{pick.restaurant_name} Â· {pick.cuisine}</p></div><span className="shrink-0 text-sm font-bold text-[var(--green)]">{formatRupees(pick.price)}</span></div>
+        {data.picks.map((pick) => <article key={pick.dish_id} className="overflow-hidden rounded-2xl border border-[var(--line)] bg-white">
+          <div className="relative aspect-[4/3] overflow-hidden bg-[var(--green-soft)]"><RepresentativeCuisineImage cuisine={pick.cuisine} restaurantId={pick.restaurant_id || pick.restaurant_name} restaurantName={pick.restaurant_name} className="h-full w-full object-cover" /><span className="absolute bottom-2 right-2 rounded-full bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-[var(--green)]">Representative image · not this restaurant</span></div>
+          <div className="p-4"><div className="flex items-start justify-between gap-3"><div><h3 className="font-bold text-[var(--green)]">{pick.name}</h3><p className="mt-1 text-xs text-[var(--ink-muted)]">{pick.restaurant_name} · {pick.cuisine}</p></div><span className="shrink-0 text-sm font-bold text-[var(--green)]">{formatRupees(pick.price)}</span></div></div>
         </article>)}
       </div>}
       {!isPending && !isError && !data?.picks?.length && <p className="mt-2 text-sm text-[var(--ink-muted)]">{data?.message || 'No matching dishes are available right now. Try Genie again later.'}</p>}

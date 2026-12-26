@@ -1,15 +1,19 @@
 import asyncio
 import json
+import time
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.language_models import BaseChatModel
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 
-from app.agent.conversations import ConversationManager, ConversationNotFoundError, redact_sensitive_text
+from app.agent.conversations import (ConversationManager, ConversationNotFoundError, ConversationPendingError,
+                                    _normalize_contextual_cart_transcript, redact_sensitive_text)
 from app.agent.graph import _explicit_cancel_request, build_graph
 from app.agent.history import message_token_estimate, summarize_trimmed_user_context, text_token_estimate, trim_history
 
@@ -124,6 +128,51 @@ def test_multi_turn_memory_refs_checkpoint_recovery_reset_and_owner_isolation() 
             await recovered_manager.turn(
                 authenticated_owner_id="owner-a", conversation_id=first.conversation_id, text="Hello again",
             )
+
+    asyncio.run(run())
+
+
+def test_activity_callbacks_measure_each_model_and_tool_span_separately() -> None:
+    async def search(city: str | None = None, **_kwargs):
+        await asyncio.sleep(0.02)
+        return {"restaurants": [{"restaurant_id": "R001", "name": "Cafe", "city": city or "Mumbai"}],
+                "page": 1, "limit": 20, "total": 1, "pages": 1}
+
+    class SearchArgs(BaseModel):
+        city: str | None = None
+        sort: str = "eta"
+        limit: int = 20
+
+    tool = StructuredTool.from_function(coroutine=search, name="search_restaurants", description="safe", args_schema=SearchArgs)
+    class Client:
+        async def langchain_tools(self, _allowed): return [tool]
+    class Model(BaseChatModel):
+        calls: int = 0
+
+        @property
+        def _llm_type(self): return "duration-test"
+
+        def bind_tools(self, _tools, **_kwargs): return self
+
+        def _generate(self, _messages, stop=None, run_manager=None, **_kwargs):
+            time.sleep(0.05)
+            self.calls += 1
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="A current restaurant is available."))])
+
+    async def run():
+        checkpointer = InMemorySaver()
+        manager = ConversationManager(build_graph(Model(), mcp_client=Client(), checkpointer=checkpointer), checkpointer)
+        events = []
+        await manager.turn(authenticated_owner_id="activity-owner", text="Find places in Mumbai",
+                           event_callback=lambda name, data: events.append((name, data)))
+        tool_event = next((data for name, data in events if name == "tool_completed"), None)
+        model_event = next((data for name, data in events if name == "model_completed"), None)
+        assert tool_event is not None, events
+        assert model_event is not None, events
+        assert tool_event["duration_ms"] >= 15
+        assert model_event["duration_ms"] >= 40
+        assert tool_event["duration_ms"] != model_event["duration_ms"]
+        assert tool_event["event_id"] != model_event["event_id"]
 
     asyncio.run(run())
 
@@ -290,7 +339,7 @@ def test_dessert_clarification_flow_fits_dynamic_context_and_updates_cart() -> N
             self.prompts.append(messages)
             self.system_prompts.append(messages[0].content)
             latest_user = next(item.content for item in reversed(messages) if isinstance(item, HumanMessage))
-            if latest_user == "Find veg dessert options":
+            if latest_user == "Find vegetarian options":
                 if not any(isinstance(item, ToolMessage) and item.name == "search_restaurants" for item in messages):
                     return AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {"city": "Pune"},
                                                                "id": f"search-{len(self.prompts)}", "type": "tool_call"}])
@@ -314,7 +363,7 @@ def test_dessert_clarification_flow_fits_dynamic_context_and_updates_cart() -> N
             history_token_budget=6000, history_max_messages=40,
             checkpointer=checkpointer,
         ), checkpointer, history_token_budget=6000, history_max_messages=40)
-        first = await manager.turn(authenticated_owner_id="dessert-owner", text="Find veg dessert options")
+        first = await manager.turn(authenticated_owner_id="dessert-owner", text="Find vegetarian options")
         assert "Which one do you mean?" in first.response
         second = await manager.turn(authenticated_owner_id="dessert-owner", conversation_id=first.conversation_id,
                                     text="126 wala, 2 quantity")
@@ -550,6 +599,177 @@ def test_interrupt_approval_rejection_high_value_expiry_stale_replay_and_recover
         assert stale_result["status"] == "stale" and stale_mcp.placements == 1
 
     asyncio.run(run())
+
+
+def test_existing_cart_checkout_routes_to_mcp_preview_and_interrupts_without_model_search():
+    async def run():
+        calls = []
+        preview_id = "P" * 43
+        cart = {"restaurant": {"restaurant_id": "R001", "name": "Masala Kitchen"},
+                "items": [{"dish_id": "D0404", "name": "Jeera Rice", "quantity": 1,
+                           "unit_price": 286, "line_total": 286}], "total": 286, "version": 8,
+                "eta_minutes": 25}
+        preview = {"confirmation_id": preview_id, "cart_version": 8, "restaurant": cart["restaurant"],
+                   "address": {"line": "1 Test Road", "city": "Mumbai"},
+                   "items": cart["items"], "total": 286, "currency": "INR", "eta_minutes": 25,
+                   "expires_at": "2999-01-01T00:00:00+00:00", "high_value": False,
+                   "additional_approval_required": False, "confirmed": False, "placed": False}
+
+        class NoArgs(BaseModel):
+            pass
+
+        async def view_cart():
+            calls.append("view_cart")
+            return {"cart": cart}
+
+        async def preview_order():
+            calls.append("preview_order")
+            return preview
+
+        cart_tool = StructuredTool.from_function(coroutine=view_cart, name="view_cart",
+            description="Read authenticated cart", args_schema=NoArgs)
+        preview_tool = StructuredTool.from_function(coroutine=preview_order, name="preview_order",
+            description="Create authoritative preview", args_schema=NoArgs)
+
+        class FakeMCP:
+            async def langchain_tools(self, _allowed):
+                return [cart_tool, preview_tool]
+
+            async def call(self, _name, _arguments):
+                raise AssertionError("No placement call is allowed before an approval interrupt.")
+
+        class NeverCalledModel:
+            def bind_tools(self, _tools):
+                return self
+
+            async def ainvoke(self, _messages):
+                raise AssertionError("Deterministic checkout should not call the model before preview.")
+
+        store = InMemorySaver()
+        graph = build_graph(NeverCalledModel(), mcp_client=FakeMCP(), checkpointer=store)
+        manager = ConversationManager(graph, store)
+        result = await manager.turn(authenticated_owner_id="checkout-owner",
+            text="placed order all which are there in cart")
+        assert calls == ["view_cart", "preview_order"]
+        assert result.status == "pending_approval"
+        assert result.pending_confirmation["confirmation_id"] == preview_id
+        assert result.pending_confirmation["preview"]["items"][0]["dish_id"] == "D0404"
+        with pytest.raises(ConversationPendingError):
+            await manager.turn(authenticated_owner_id="checkout-owner", conversation_id=result.conversation_id,
+                               text="approve")
+        assert calls == ["view_cart", "preview_order"], "free text cannot resume or place the pending order"
+
+    asyncio.run(run())
+
+
+def test_independent_named_food_request_replaces_old_restaurant_context():
+    async def run():
+        calls = []
+
+        class SearchArgs(BaseModel):
+            query: str
+            limit: int = 10
+            sort: str = "rating"
+
+        async def search_dishes(query, limit=10, sort="rating"):
+            calls.append(("search_dishes", query))
+            return {"query": query, "city": "Pune", "max_price": 500,
+                    "matches": [{"dish_id": "D0404", "restaurant_id": "R017", "name": "Jeera Rice",
+                                 "restaurant_name": "Masala Kitchen 17", "city": "Pune", "cuisine": "North Indian",
+                                 "dietary_type": "veg", "jain_friendly": True, "allergens": [],
+                                 "price": 286, "rating": 4.7, "eta_minutes": 25}],
+                    "alternatives": [], "total": 1, "complete": True}
+
+        dish_tool = StructuredTool.from_function(coroutine=search_dishes, name="search_dishes",
+            description="Search current dishes", args_schema=SearchArgs)
+        class RestaurantArgs(BaseModel):
+            city: str | None = None
+            sort: str = "eta"
+            limit: int = 20
+        async def search_restaurants(city=None, sort="eta", limit=20):
+            return {"restaurants": [{"restaurant_id": "R001", "name": "Dosa House", "city": city or "Pune",
+                                     "cuisine": "South Indian", "rating": 4.5, "is_open": True,
+                                     "price_band": 1, "eta_minutes": 20}], "total": 1}
+        restaurant_tool = StructuredTool.from_function(coroutine=search_restaurants,
+            name="search_restaurants", description="Search current restaurants", args_schema=RestaurantArgs)
+
+        class FakeMCP:
+            async def langchain_tools(self, _allowed):
+                return [restaurant_tool, dish_tool]
+
+        class Model:
+            def bind_tools(self, _tools): return self
+            async def ainvoke(self, _messages):
+                return AIMessage(content="Dosa House was found.")
+
+        store = InMemorySaver()
+        manager = ConversationManager(build_graph(Model(), mcp_client=FakeMCP(), checkpointer=store), store)
+        first = await manager.turn(authenticated_owner_id="food-owner", text="Find a place in Pune")
+        assert first.context["last_restaurant_id"] == "R001"
+        second = await manager.turn(authenticated_owner_id="food-owner", conversation_id=first.conversation_id,
+                                    text="i need jeera rice")
+        assert calls == [("search_dishes", "jeera rice")]
+        assert second.metrics["tool_names"] == ["search_dishes"]
+        assert second.context["selected_dish_ids"] == ["D0404"]
+        assert "selected_restaurant_ids" not in second.context
+
+    asyncio.run(run())
+
+
+def test_more_options_continues_the_grounded_search_and_maps_only_displayed_page():
+    async def run():
+        calls = []
+        records = [{"dish_id": f"D{i:04d}", "restaurant_id": "R001", "name": f"Biryani {i}",
+                    "restaurant_name": "Cafe", "city": "Mumbai", "cuisine": "Biryani",
+                    "dietary_type": "veg", "jain_friendly": True, "allergens": [],
+                    "price": 200 + i, "rating": 4.8 - i / 20, "eta_minutes": 25}
+                   for i in range(1, 8)]
+
+        class SearchArgs(BaseModel):
+            query: str
+            original_query: str | None = None
+            limit: int = 10
+            offset: int = 0
+            sort: str = "rating"
+
+        async def search_dishes(query, original_query=None, limit=10, offset=0, sort="rating"):
+            calls.append({"query": query, "original_query": original_query, "offset": offset, "sort": sort})
+            return {"query": original_query or query, "city": "Mumbai", "max_price": 500,
+                    "offset": offset, "matches": records[offset:offset + limit], "alternatives": [],
+                    "total": len(records), "complete": True}
+
+        dish_tool = StructuredTool.from_function(coroutine=search_dishes, name="search_dishes",
+            description="Search current dishes", args_schema=SearchArgs)
+
+        class FakeMCP:
+            async def langchain_tools(self, _allowed): return [dish_tool]
+
+        class Model:
+            def bind_tools(self, _tools): return self
+            async def ainvoke(self, _messages): return AIMessage(content="Search finished.")
+
+        saver = InMemorySaver()
+        manager = ConversationManager(build_graph(Model(), mcp_client=FakeMCP(), checkpointer=saver), saver)
+        first = await manager.turn(authenticated_owner_id="paging-owner", text="List all biryani options")
+        assert first.context["dish_search_context"]["next_offset"] == 3
+        assert [item["dish_id"] for item in first.context["displayed_dish_refs"]] == ["D0001", "D0002", "D0003"]
+        second = await manager.turn(authenticated_owner_id="paging-owner", conversation_id=first.conversation_id,
+                                    text="Show more")
+        assert calls == [
+            {"query": "biryani", "original_query": None, "offset": 0, "sort": "rating"},
+            {"query": "biryani", "original_query": "biryani", "offset": 3, "sort": "rating"},
+        ]
+        assert [item["dish_id"] for item in second.context["displayed_dish_refs"]] == ["D0004", "D0005", "D0006"]
+        assert "Showing 4–6 of 7 eligible dish records" in second.messages[-1].content
+
+    asyncio.run(run())
+
+
+def test_speech_card_correction_requires_a_displayed_valid_option():
+    refs = [{"dish_id": "D0001"}, {"dish_id": "D0002"}, {"dish_id": "D0003"}]
+    assert _normalize_contextual_cart_transcript("And second to card", refs) == "Add second to my cart"
+    assert _normalize_contextual_cart_transcript("And fourth to card", refs) == "And fourth to card"
+    assert _normalize_contextual_cart_transcript("And second to card", []) == "And second to card"
 
 
 def _tracking_graph(checkpointer, *, order_count=1, cancellation_error=None):

@@ -38,6 +38,8 @@ const FIT_TERMS = {
   evening_snacks: /\b(samosa|chaat|pakora|vada|roll|sandwich|fries|momo|cutlet|pav|tikki|spring roll|puff|snack|frankie)\b/i,
   dinner: /\b(thali|biryani|rice|meal|curry|dal|roti|naan|paneer|bowl|chicken|fish|pulao|noodles|pizza)\b/i,
   late_night: /\b(biryani|rice|roll|sandwich|burger|pizza|noodles|momo|meal|thali|fries)\b/i,
+  dessert: /\b(gulab jamun|brownie|custard|rasmalai|ice cream|kheer|halwa|cake|sweet|dessert|laddu|jalebi)\b/i,
+  beverage: /\b(tea|coffee|juice|shake|lassi|soda|water|drink|beverage|chai)\b/i,
 };
 
 export function mealPeriodAt(now = new Date()) {
@@ -120,7 +122,16 @@ export async function getTimeAwareRecommendations(user, { now = new Date(), pers
       + Number(dish.rating || 0);
     return score(right) - score(left) || left.id.localeCompare(right.id);
   });
-  const picks = candidates.slice(0, 4).map((dish) => publicPick(dish, restaurantById.get(dish.restaurant_id)));
+  const family = (name) => String(name).replace(/\s*\([^)]*\)/g, '').replace(/\b(?:combo|regular|large|small|special|classic|premium)\b/ig, '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+  const varied = [];
+  const seenFamilies = new Set();
+  for (const dish of candidates) {
+    const key = family(dish.name);
+    if (!seenFamilies.has(key)) { seenFamilies.add(key); varied.push(dish); }
+    if (varied.length === 4) break;
+  }
+  for (const dish of candidates) if (varied.length < 4 && !varied.includes(dish)) varied.push(dish);
+  const picks = varied.map((dish) => publicPick(dish, restaurantById.get(dish.restaurant_id)));
   return {
     meal_period: period.key, meal_label: period.label, picks, fallback,
     message: picks.length ? (fallback ? 'No dishes clearly matched this meal period, so these safe open-menu picks are shown.' : null)

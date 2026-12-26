@@ -22,8 +22,10 @@ router.get('/:id/menu', async (request, response, next) => {
   try {
     if (!ID.test(request.params.id)) return response.status(400).json({ error: { code: 'INVALID_RESTAURANT_ID', message: 'Restaurant id must use the original R### format.' } });
     const menu = await getMenu(request.params.id, request.query, {
+      city: request.user.city,
       dietaryPreference: request.user.dietaryPreference,
       allergens: request.user.allergens ?? [],
+      defaultBudget: request.user.defaultBudget,
       deliveryAddress: selectedAddress(request.user),
     });
     if (!menu) return response.status(404).json({ error: { code: 'RESTAURANT_NOT_FOUND', message: 'Restaurant was not found.' } });

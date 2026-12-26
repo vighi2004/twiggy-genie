@@ -22,6 +22,20 @@ class AuthenticatedPrincipal:
     dietary_preference: str = field(repr=False)
     access_token: str = field(repr=False)
     backend_client: BackendApiClient = field(repr=False, compare=False)
+    city: str | None = None
+    allergens: tuple[str, ...] = field(default_factory=tuple, repr=False)
+    default_budget: int | None = field(default=None, repr=False)
+
+    @property
+    def profile_context(self) -> dict:
+        profile = {"diet": self.dietary_preference}
+        if self.city:
+            profile["city"] = self.city
+        if self.allergens:
+            profile["allergens"] = list(self.allergens)
+        if self.default_budget is not None:
+            profile["budget"] = self.default_budget
+        return profile
 
 
 _current_principal: ContextVar[AuthenticatedPrincipal | None] = ContextVar(
@@ -86,7 +100,13 @@ class MCPBearerAuthMiddleware:
             return
 
         principal_token = _current_principal.set(
-            AuthenticatedPrincipal(user_id, dietary_preference, token, backend_client)
+            AuthenticatedPrincipal(
+                user_id, dietary_preference, token, backend_client,
+                city=user.get("city") if isinstance(user.get("city"), str) else None,
+                allergens=tuple(item for item in user.get("allergens", []) if isinstance(item, str))
+                if isinstance(user.get("allergens", []), list) else (),
+                default_budget=user.get("defaultBudget") if isinstance(user.get("defaultBudget"), int) else None,
+            )
         )
         try:
             await self.app(scope, receive, send)

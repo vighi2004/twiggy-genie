@@ -179,8 +179,9 @@ class OrderHistoryItem(BaseModel):
     total: int | float
     currency: Literal["INR"] = "INR"
     status: OrderStatus
-    eta_minutes: int
+    eta_minutes: int | None = None
     estimated_delivery_at: str | None = None
+    placed_at: str | None = None
     status_history: list[OrderStatusHistoryItem]
     cancellation_eligible: bool
     simulated_delivery: bool = True
@@ -358,6 +359,15 @@ async def remove_cart_item(dish_id: str) -> CartToolOutput:
     return await _cart_mutation("DELETE", f"/api/cart/items/{dish_id}", params={"version": current.cart.version})
 
 
+@mcp_server.tool(name="clear_cart", description="Remove every item from the authenticated user's cart after the current cart was explicitly reviewed. This is a protected, single-attempt mutation.", structured_output=True)
+async def clear_cart() -> CartToolOutput:
+    """Clear the current cart once using the version from an authoritative read."""
+    current = await view_cart()
+    if current.error:
+        return current
+    return await _cart_mutation("DELETE", "/api/cart", {"version": current.cart.version})
+
+
 @mcp_server.tool(name="replace_cart_item", description="Atomically replace one cart line with a canonical dish ID, preserving the original if any replacement check fails. Replacement must remain at the same restaurant.", structured_output=True)
 async def replace_cart_item(old_dish_id: str, new_dish_id: str, quantity: StrictInt = 1) -> CartToolOutput:
     if not DISH_ID_PATTERN.fullmatch(old_dish_id) or not DISH_ID_PATTERN.fullmatch(new_dish_id) or not 1 <= quantity <= 99:
@@ -528,8 +538,12 @@ async def list_orders() -> ListOrdersOutput:
             restaurant=OrderRestaurantSummary(restaurant_id=order["restaurant"]["id"], name=order["restaurant"]["name"]),
             items=[_order_item_summary(item) for item in order["items"]],
             total=order["total"], currency=order["currency"], status=order["status"],
-            eta_minutes=order["eta_minutes"],
-            estimated_delivery_at=order["estimated_delivery_at"].isoformat() if hasattr(order["estimated_delivery_at"], "isoformat") else str(order["estimated_delivery_at"]),
+            eta_minutes=order.get("eta_minutes"),
+            estimated_delivery_at=(order.get("estimated_delivery_at").isoformat()
+                if hasattr(order.get("estimated_delivery_at"), "isoformat")
+                else str(order["estimated_delivery_at"]) if order.get("estimated_delivery_at") is not None else None),
+            placed_at=(order.get("placed_at").isoformat() if hasattr(order.get("placed_at"), "isoformat")
+                       else str(order["placed_at"]) if order.get("placed_at") is not None else None),
             status_history=[OrderStatusHistoryItem(status=item["status"],
                 at=item["at"].isoformat() if hasattr(item["at"], "isoformat") else str(item["at"]))
                 for item in order["status_history"]],

@@ -12,17 +12,17 @@ import { usePageTitle } from '../hooks/usePageTitle.js';
 import { aiApi, streamConversation } from '../services/aiApi.js';
 import { commerceApi } from '../services/commerceApi.js';
 import { formatRupees } from '../utils/format.js';
-import { genieErrorMessage } from '../utils/genieErrors.js';
+import { detectGenieResponseLanguage, genieErrorMessage } from '../utils/genieErrors.js';
 import { isPersonalizationEnabled } from '../utils/personalization.js';
 import { claimAutoReadResponse, createSpeechRecognition, isSpeechRecognitionSupported, isSpeechSynthesisSupported, startSpeechOutput } from '../utils/voice.js';
+import { createConversationEventGate, createNewChatUiState } from '../utils/genieConversation.js';
 
 const starters = ['Find a veg dinner under ₹500', 'Mujhe Jain-friendly dinner suggest karo', 'Show my cart and help me check out'];
 const staleCodes = new Set(['CONFIRMATION_EXPIRED', 'CONFIRMATION_STALE', 'CONFIRMATION_CONSUMED', 'CONFIRMATION_REPLAYED', 'INVALID_APPROVAL']);
-const errorText = genieErrorMessage;
-
 export default function GeniePage() {
   usePageTitle('Genie AI');
   const { token, user } = useAuth();
+  const errorText = (error) => genieErrorMessage(error, voiceLanguage);
   const location = useLocation();
   const queryClient = useQueryClient();
   const userId = user?._id || user?.id;
@@ -55,13 +55,23 @@ export default function GeniePage() {
   const speechControllerRef = useRef(null);
   const speechGenerationRef = useRef(0);
   const autoReadRequestIdsRef = useRef(new Set());
+  const conversationEventGateRef = useRef(createConversationEventGate());
+  const scrollContainerRef = useRef(null);
+  const resetScrollPendingRef = useRef(false);
   const voiceInputSupported = isSpeechRecognitionSupported();
   const voiceOutputSupported = isSpeechSynthesisSupported();
   useEffect(() => {
     const requestedMessage = new URLSearchParams(location.search).get('message');
     if (requestedMessage && requestedMessage.length <= 4000) setDraft(requestedMessage);
   }, [location.search]);
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, busy, pending, pendingCancellation]);
+  useEffect(() => {
+    if (resetScrollPendingRef.current) {
+      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+      if (!busy) resetScrollPendingRef.current = false;
+      return;
+    }
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, busy, pending, pendingCancellation]);
   useEffect(() => () => {
     recognitionRef.current?.abort?.();
     speechGenerationRef.current += 1;
@@ -140,7 +150,7 @@ export default function GeniePage() {
     speechControllerRef.current = null;
     setSpeakingMessage(null);
   };
-  const playSpeech = (text, messageId) => {
+  const playSpeech = (text, messageId, responseLanguage = voiceLanguage) => {
     if (speechMutedRef.current) return;
     speechGenerationRef.current += 1;
     const generation = speechGenerationRef.current;
@@ -149,7 +159,7 @@ export default function GeniePage() {
     setSpeakingMessage(null);
     setVoiceError('');
     const controller = startSpeechOutput(text, {
-      language: voiceLanguage,
+      language: responseLanguage,
       onEnd: () => { if (speechGenerationRef.current === generation) { speechControllerRef.current = null; setSpeakingMessage(null); } },
       onError: (message) => { if (speechGenerationRef.current === generation) { speechControllerRef.current = null; setSpeakingMessage(null); setVoiceError(message); } },
     });
@@ -157,20 +167,23 @@ export default function GeniePage() {
     speechControllerRef.current = controller;
     setSpeakingMessage(messageId);
   };
-  const readAloud = (text, messageId) => {
+  const readAloud = (text, messageId, responseLanguage) => {
     if (speakingMessage === messageId) { stopSpeaking(); return; }
-    playSpeech(text, messageId);
+    playSpeech(text, messageId, responseLanguage || voiceLanguage);
   };
-  const autoReadResponse = (text, requestId, wasVoice) => {
+  const autoReadResponse = (text, requestId, wasVoice, responseLanguage) => {
     if (claimAutoReadResponse({ requestId, conversationId, voiceOriginated: wasVoice,
       enabled: autoReadRepliesRef.current, muted: speechMutedRef.current,
       response: text, seenRequestIds: autoReadRequestIdsRef.current })) {
-      playSpeech(text, `auto-${requestId}`);
+      playSpeech(text, `auto-${requestId}`, responseLanguage);
     }
   };
-  const appendResult = async (result, userText = null) => {
+  const appendResult = async (result, userText = null, responseLanguage = 'en-IN') => {
     setConversationId(result.conversation_id || conversationId);
-    setMessages((current) => [...current, ...(userText ? [{ role: 'user', content: userText }] : []), { role: 'assistant', content: result.assistant_message || 'I could not produce a response.', order: result.order || null }]);
+    setMessages((current) => [...current, ...(userText ? [{ role: 'user', content: userText }] : []), {
+      role: 'assistant', content: result.assistant_message || 'I could not produce a response.',
+      order: result.order || result.tracking || null, orders: result.orders || [], responseLanguage,
+    }]);
     setCatalog(result.catalog || catalog);
     setCart(result.cart || cart);
     setPending(result.pending_confirmation || null);
@@ -180,56 +193,26 @@ export default function GeniePage() {
   const submit = async (text = draft) => {
     const message = text.trim();
     if (!message || busyRef.current || pending || pendingCancellation) return;
+    const previousLanguage = [...messages].reverse().find((item) => item.role === 'assistant')?.responseLanguage || 'en-IN';
+    const responseLanguage = detectGenieResponseLanguage(message, voiceLanguage, previousLanguage);
+    let requestGeneration = null;
+    let requestId = null;
     const wasVoiceDraft = voiceDraftRef.current;
     voiceDraftRef.current = false;
     busyRef.current = true; setBusy(true); setError(''); setDraft('');
     try {
-      if (/\b(?:place (?:the |this |my |an )?order|checkout|order this|buy now|order place karo|order kar do|checkout karo)\b/i.test(message)) {
-        const current = await commerceApi.checkout.getCart(token);
-        if (current.cart?.items?.length) {
-          const { preview } = await commerceApi.checkout.previewOrder(token);
-          const reply = voiceLanguage === 'hi-IN'
-            ? 'यह सर्वर का मौजूदा ऑर्डर पूर्वावलोकन है। आगे बढ़ने के लिए इसे जाँचकर स्पष्ट रूप से मंज़ूरी दें; अभी कोई ऑर्डर नहीं दिया गया है।'
-            : 'Here is the current server preview. Review it and explicitly approve to continue; nothing has been placed.';
-          setMessages((items) => [...items, { role: 'user', content: message }, { role: 'assistant', content: reply }]);
-          setCart(current.cart); setPending({ preview, confirmation_id: preview.confirmation_id, direct: true });
-          await queryClient.invalidateQueries({ queryKey: ['cart', userId] });
-          autoReadResponse(reply, crypto.randomUUID(), wasVoiceDraft);
-          return;
-        }
-      }
-      if (/\b(?:latest order|most recent order|mera latest order|mera last order|latest wala order)\b/i.test(message)) {
-        const { orders = [] } = await commerceApi.checkout.getOrders(token);
-        const latest = [...orders].sort((a, b) => new Date(b.placed_at).getTime() - new Date(a.placed_at).getTime())[0];
-        if (!latest) {
-          const reply = voiceLanguage === 'hi-IN' ? 'आपके खाते में अभी कोई ऑर्डर नहीं है।' : 'You do not have an order yet.';
-          setMessages((current) => [...current, { role: 'user', content: message }, { role: 'assistant', content: reply }]);
-          autoReadResponse(reply, crypto.randomUUID(), wasVoiceDraft);
-          return;
-        }
-        const { tracking } = await commerceApi.checkout.trackOrder(token, latest.order_id);
-        const deliveredAt = tracking.status_history?.find((entry) => entry.status === 'DELIVERED')?.at;
-        const when = tracking.status === 'CANCELLED' ? ' Delivery cancelled.' : tracking.status === 'DELIVERED' && deliveredAt ? ` Delivered at ${serverDate(deliveredAt)}.` : tracking.estimated_delivery_at ? ` Server ETA: ${serverDate(tracking.estimated_delivery_at)}.` : '';
-        const whenHindi = tracking.status === 'CANCELLED' ? ' डिलीवरी रद्द कर दी गई है।' : tracking.status === 'DELIVERED' && deliveredAt ? ` डिलीवरी का समय ${serverDate(deliveredAt)}.` : tracking.estimated_delivery_at ? ` सर्वर का अनुमानित डिलीवरी समय ${serverDate(tracking.estimated_delivery_at)}.` : '';
-        const reply = voiceLanguage === 'hi-IN'
-          ? `आपका पिछला ऑर्डर ${tracking.restaurant.name} से है। स्थिति ${tracking.status.replaceAll('_', ' ')} है। कुल ${formatRupees(tracking.total)}.${whenHindi}`
-          : `Your latest order from ${tracking.restaurant.name} is ${tracking.status.replaceAll('_', ' ')}. Total ${formatRupees(tracking.total)}.${when}`;
-        setMessages((current) => [...current, { role: 'user', content: message }, { role: 'assistant', content: reply, order: tracking }]);
-        autoReadResponse(reply, crypto.randomUUID(), wasVoiceDraft);
-        setConversationId(null);
-        await queryClient.invalidateQueries({ queryKey: ['orders', userId] });
-        return;
-      }
       setActivity([]);
       const resumable = streamRequestRef.current;
       const cameFromVoice = wasVoiceDraft || Boolean(resumable?.cameFromVoice && resumable.message === message && resumable.conversationId === conversationId);
-      const requestId = resumable && resumable.message === message && resumable.conversationId === conversationId
+      requestId = resumable && resumable.message === message && resumable.conversationId === conversationId
         ? resumable.requestId : crypto.randomUUID();
       streamRequestRef.current = { requestId, message, conversationId, cameFromVoice };
+      requestGeneration = conversationEventGateRef.current.begin(requestId);
       const result = await streamConversation({
         conversationId, message, token, requestId, personalizationEnabled: isPersonalizationEnabled(userId),
-        responseLanguage: voiceLanguage,
+        responseLanguage,
         onEvent: (type, event) => {
+          if (!conversationEventGateRef.current.accepts(requestGeneration, requestId)) return;
           if (type === 'request_started') setActivity([{ id: 'request', label: 'Request started', status: 'active', startedAt: performance.now() }]);
           else if (type === 'model_processing') setActivity((items) => [...items, { id: event.event_id, label: 'Genie is processing your request', status: 'active', startedAt: performance.now() }]);
           else if (type === 'model_completed' || type === 'model_failed') setActivity((items) => items.map((item) => item.id === event.event_id ? { ...item, ...event, status: type === 'model_completed' ? 'success' : 'failed' } : item));
@@ -240,24 +223,57 @@ export default function GeniePage() {
           else if (type === 'final_response') setActivity((items) => completeActiveActivities(items, event, performance.now()));
         },
       });
-      streamRequestRef.current = null;
-      await appendResult(result, message);
-      if (result.error_code) setError(genieErrorMessage({ code: result.error_code }));
-      else autoReadResponse(result.assistant_message, requestId, cameFromVoice);
+      if (!conversationEventGateRef.current.accepts(requestGeneration, requestId)) return;
+      await appendResult(result, message, responseLanguage);
+      if (!conversationEventGateRef.current.accepts(requestGeneration, requestId)) return;
+      if (streamRequestRef.current?.requestId === requestId) streamRequestRef.current = null;
+      if (result.error_code) setError(genieErrorMessage({ code: result.error_code }, responseLanguage));
+      else autoReadResponse(result.assistant_message, requestId, cameFromVoice, responseLanguage);
     } catch (caught) {
+      if (requestGeneration != null && !conversationEventGateRef.current.accepts(requestGeneration, requestId)) return;
       const body = caught.response;
       if (body?.preview) setPending({ preview: body.preview, confirmation_id: body.preview.confirmation_id });
       if (body?.pending_cancellation) setPendingCancellation(body.pending_cancellation);
-      setError(errorText(caught));
+      setError(genieErrorMessage(caught, responseLanguage));
       setDraft(message);
-    } finally { busyRef.current = false; setBusy(false); }
+    } finally {
+      const requestStillOwnsUi = requestGeneration == null
+        || conversationEventGateRef.current.complete(requestGeneration, requestId);
+      if (requestStillOwnsUi) {
+        busyRef.current = false; setBusy(false);
+      }
+    }
   };
   const reset = async () => {
-    if (busyRef.current) return;
-    stopRecording();
+    const nextState = createNewChatUiState({ busy: busyRef.current, pending, pendingCancellation });
+    if (!nextState) return;
+    if (recognitionRef.current) {
+      const recognition = recognitionRef.current;
+      recognitionGenerationRef.current += 1;
+      recognitionRef.current = null;
+      try { recognition.abort?.(); } catch { /* recording is already invalidated */ }
+    }
+    setRecording(false);
     stopSpeaking();
     busyRef.current = true; setBusy(true); setError('');
-    try { if (conversationId) await aiApi.reset(conversationId, token); setConversationId(null); setMessages([]); setCatalog({}); setCatalogDetails([]); setCart({}); setPending(null); setPendingCancellation(null); }
+    try {
+      if (conversationId) await aiApi.reset(conversationId, token);
+      conversationEventGateRef.current.reset();
+      streamRequestRef.current = null;
+      autoReadRequestIdsRef.current.clear();
+      voiceDraftRef.current = nextState.voiceDraft;
+      resetScrollPendingRef.current = true;
+      setConversationId(nextState.conversationId);
+      setMessages(nextState.messages);
+      setCatalog(nextState.catalog);
+      setCatalogDetails(nextState.catalogDetails);
+      setPending(nextState.pending);
+      setPendingCancellation(nextState.pendingCancellation);
+      setDraft(nextState.draft);
+      setError(nextState.error);
+      setActivity(nextState.activity);
+      setVoiceError(nextState.voiceError);
+    }
     catch (caught) { setError(errorText(caught)); }
     finally { busyRef.current = false; setBusy(false); }
   };
@@ -304,12 +320,12 @@ export default function GeniePage() {
 
   return <div className="page-enter mx-auto grid max-w-5xl gap-5 lg:grid-cols-[minmax(0,1fr)_280px]">
     <section className="min-w-0">
-      <header className="mb-5 flex items-center justify-between gap-3"><div><p className="mb-1 text-xs font-bold uppercase tracking-[1.4px] text-[var(--orange)]">Your food companion</p><h1 className="text-3xl font-extrabold text-[var(--green)]">Genie AI</h1></div><Button type="button" variant="secondary" size="sm" disabled={busy} onClick={reset}><RotateCcw size={15} />New chat</Button></header>
+      <header className="mb-5 flex items-center justify-between gap-3"><div><p className="mb-1 text-xs font-bold uppercase tracking-[1.4px] text-[var(--orange)]">Your food companion</p><h1 className="text-3xl font-extrabold text-[var(--green)]">Genie AI</h1></div><Button type="button" variant="secondary" size="sm" disabled={busy || Boolean(pending || pendingCancellation)} onClick={reset}><RotateCcw size={15} />New chat</Button></header>
       <Card className="overflow-hidden">
-      <div className="flex min-h-[58vh] max-h-[70vh] flex-col overflow-y-auto p-4 sm:p-6" aria-live="polite" aria-label="Conversation messages">
+      <div ref={scrollContainerRef} className="flex min-h-[58vh] max-h-[70vh] flex-col overflow-y-auto p-4 sm:p-6" aria-live="polite" aria-label="Conversation messages">
           {!messages.length && <div className="m-auto max-w-lg py-8 text-center"><span className="mx-auto grid size-14 place-items-center rounded-2xl bg-[var(--green-soft)] text-[var(--green)]"><Sparkles size={25} /></span><h2 className="mt-4 text-xl font-extrabold text-[var(--green)]">What sounds good?</h2><p className="mt-2 text-sm text-[var(--ink-muted)]">Chat in English or Hinglish. Genie checks your saved food restrictions and current menu.</p><div className="mt-5 flex flex-wrap justify-center gap-2">{starters.map((item) => <button key={item} type="button" disabled={busy} onClick={() => submit(item)} className="rounded-full border border-[var(--line)] bg-white px-3 py-2 text-left text-xs font-semibold text-[var(--green)] hover:border-[var(--orange)] disabled:opacity-50">{item}</button>)}</div></div>}
           <div className="space-y-4">{messages.map((message, index) => <Message key={`${index}-${message.role}`} message={message} messageId={`${index}-${message.role}`} speaking={speakingMessage === `${index}-${message.role}`} speechSupported={voiceOutputSupported} speechMuted={speechMuted} onReadAloud={readAloud} />)}</div>
-          {(busy || activity.length > 0) && <LiveActivity items={activity} busy={busy} />}
+          {activity.length > 0 && <LiveActivity items={activity} busy={busy} />}
           {pending && <PreviewApproval pending={pending} busy={busy} onApprove={() => decideApproval('approve')} onReject={() => decideApproval('reject')} />}
           {pendingCancellation && <Card className="mt-4 border-[#efc0a9] bg-[#fff8f2] p-4"><h3 className="font-bold text-[var(--green)]">Confirm cancellation</h3><p className="mt-2 text-sm">Order <span className="font-mono">{pendingCancellation.order_id}</span>{pendingCancellation.order?.restaurant?.name ? ` · ${pendingCancellation.order.restaurant.name}` : ''}</p><p className="mt-1 text-xs text-[var(--ink-muted)]">This will use the authenticated cancellation workflow.</p><div className="mt-3 flex gap-2"><Button type="button" variant="accent" disabled={busy} onClick={() => decideCancellation('approve')}><Check size={15} />Confirm cancellation</Button><Button type="button" variant="secondary" disabled={busy} onClick={() => decideCancellation('reject')}><X size={15} />Keep order</Button></div></Card>}
           <div ref={bottomRef} />
@@ -326,7 +342,7 @@ export default function GeniePage() {
 }
 
 export function LiveActivity({ items, busy }) {
-  if (!items.length && !busy) return null;
+  if (!items.length) return null;
   return <section className="mt-4 rounded-xl border border-[var(--line)] bg-white/80 p-3" aria-label="Genie live activity" aria-live="polite">
     <h2 className="mb-2 text-xs font-bold uppercase tracking-wide text-[var(--ink-muted)]">Live activity</h2>
     <ol className="space-y-2">{items.map((item) => <ActivityRow key={item.id} item={item} busy={busy} />)}</ol>
@@ -358,7 +374,7 @@ function ActivityRow({ item, busy }) {
 
 export function Message({ message, messageId, speaking = false, speechSupported = true, speechMuted = false, onReadAloud }) {
   const user = message.role === 'user';
-  return <div className={`flex gap-2.5 ${user ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[88%] overflow-x-auto rounded-2xl px-4 py-3 text-sm leading-6 ${user ? 'bg-[var(--green)] text-white' : 'bg-[var(--green-soft)] text-[var(--green)]'}`}><div className="mb-1 text-[10px] font-bold uppercase tracking-wide opacity-70">{user ? 'You' : 'Genie'}</div><SafeMarkdown text={message.content}/>{message.order && <OrderSuccess order={message.order}/>} {!user && <Button type="button" variant="ghost" size="sm" disabled={!speechSupported || speechMuted} title={!speechSupported ? 'Voice playback is not supported in this browser' : speechMuted ? 'Unmute speech to read this response' : undefined} aria-label={speaking ? 'Stop reading response' : 'Read response aloud'} onClick={() => onReadAloud?.(message.content, messageId)} className="mt-2 min-h-8 px-2 text-xs">{speaking ? <><VolumeX size={14}/>Stop reading</> : <><Volume2 size={14}/>Read aloud</>}</Button>}</div></div>;
+  return <div className={`flex gap-2.5 ${user ? 'justify-end' : 'justify-start'}`}><div className={`max-w-[88%] overflow-x-auto rounded-2xl px-4 py-3 text-sm leading-6 ${user ? 'bg-[var(--green)] text-white' : 'bg-[var(--green-soft)] text-[var(--green)]'}`}><div className="mb-1 text-[10px] font-bold uppercase tracking-wide">{user ? 'You' : 'Genie'}</div><SafeMarkdown text={message.content}/>{message.order && <OrderSuccess order={message.order}/>} {message.orders?.length > 0 && <OrderHistoryList orders={message.orders} language={message.responseLanguage}/>} {!user && <Button type="button" variant="ghost" size="sm" disabled={!speechSupported || speechMuted} title={!speechSupported ? 'Voice playback is not supported in this browser' : speechMuted ? 'Unmute speech to read this response' : undefined} aria-label={speaking ? 'Stop reading response' : 'Read response aloud'} onClick={() => onReadAloud?.(message.content, messageId, message.responseLanguage)} className="mt-2 min-h-8 px-2 text-xs">{speaking ? <><VolumeX size={14}/>Stop reading</> : <><Volume2 size={14}/>Read aloud</>}</Button>}</div></div>;
 }
 
 export function SafeMarkdown({ text }) {
@@ -367,8 +383,25 @@ export function SafeMarkdown({ text }) {
 export function OrderSuccess({ order }) {
   return <Card className="mt-3 border-[#c7ddc3] bg-white p-3"><p className="font-bold text-[var(--green)]">{order.status === 'PLACED' ? 'Order placed · simulated' : 'Order update · simulated'}</p><dl className="mt-2 grid gap-1 text-xs"><div><dt className="inline text-[var(--ink-muted)]">Order ID: </dt><dd className="inline break-all font-mono">{order.order_id}</dd></div><div><dt className="inline text-[var(--ink-muted)]">Total: </dt><dd className="inline font-bold">{formatRupees(order.total)}</dd></div><div><dt className="inline text-[var(--ink-muted)]">Status: </dt><dd className="inline">{order.status}</dd></div></dl><Link to={`/orders/${encodeURIComponent(order.order_id)}`} className="mt-3 inline-flex rounded-full bg-[var(--green)] px-3 py-2 text-xs font-bold text-white">Track order</Link></Card>;
 }
-const serverDate = (value) => new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(new Date(value));
 
+export function OrderHistoryList({ orders, language = 'en-IN' }) {
+  const hindi = language === 'hi-IN';
+  const hinglish = language === 'hinglish';
+  return <section className="mt-3 space-y-2" aria-label={hindi ? 'ऑर्डर इतिहास' : 'Order history'}>
+    {orders.map((order) => {
+      const placedAt = order.placed_at && Number.isFinite(Date.parse(order.placed_at))
+        ? new Intl.DateTimeFormat(hindi ? 'hi-IN' : 'en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(new Date(order.placed_at))
+        : null;
+      return <article key={order.order_id} className="rounded-xl border border-[var(--line)] bg-white p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2"><strong className="text-[var(--green)]">{order.restaurant?.name || 'Restaurant'}</strong><span className="font-bold">{order.status}</span></div>
+        <p className="mt-1 text-[var(--ink-muted)]">{order.items?.map((item) => `${item.quantity} × ${item.name}`).join(', ')}</p>
+        <p className="mt-1">{hindi ? 'कुल' : hinglish ? 'Total' : 'Total'}: <strong>{formatRupees(order.total)}</strong></p>
+        {placedAt && <p className="mt-1 text-[var(--ink-muted)]">{hindi ? 'ऑर्डर समय' : hinglish ? 'Order time' : 'Placed'}: {placedAt}</p>}
+        <Link to={`/orders/${encodeURIComponent(order.order_id)}`} className="mt-2 inline-flex font-bold text-[var(--green)] underline">{hindi ? 'ट्रैक करें' : 'Track order'}</Link>
+      </article>;
+    })}
+  </section>;
+}
 function PreviewApproval({ pending, busy, onApprove, onReject }) {
   const preview = pending.preview || {};
   const items = preview.items || [];

@@ -153,6 +153,7 @@ class MCPToolClient:
                 return await self.call(_name, _plain_json(kwargs))
 
             safe_descriptions = {
+                "search_dishes": "Search current eligible dishes by a clear food name across the authenticated user's saved city. Saved profile diet, allergens and budget and current restaurant availability are enforced. Returns current prices, ETA and canonical dish/restaurant IDs. A complete zero-result response proves no match; alternatives never change the cart.",
                 "search_restaurants": "Search restaurants using optional name, city, cuisine, price, rating and ETA filters. Do not provide a dietary profile; saved dietary and allergen rules are enforced by the authenticated backend.",
                 "get_menu": "Read a restaurant menu by original restaurant ID using price, rating or Jain filters. Do not provide dietary type or allergen profile fields; saved profile restrictions are enforced by the authenticated backend. Results preserve IDs, prices, dietary type, Jain suitability, allergens and ETA.",
                 "add_to_cart": "Add a canonical dish ID and quantity to the authenticated cart. Server checks current cart version, price, profile restrictions, restaurant availability and budget.",
@@ -160,6 +161,7 @@ class MCPToolClient:
                 "view_cart": "Read the authoritative current cart including canonical IDs, quantities, prices, total, version and ETA.",
                 "update_cart_quantity": "Set a current cart line to an exact quantity by canonical dish ID.",
                 "remove_cart_item": "Remove one current cart line by canonical dish ID.",
+                "clear_cart": "Remove every line from the current authenticated cart after the user explicitly asks to clear it.",
                 "replace_cart_item": "Atomically replace a current cart line with another canonical dish ID from the same restaurant.",
                 "preview_order": "Create an authoritative, expiring preview of the current cart. This never places an order; the authenticated app asks the user to approve the exact returned preview.",
                 "track_order": "Read authoritative status for one canonical order ID. Delivery status is simulated; never cancel based on a status inquiry.",
@@ -271,7 +273,15 @@ def compact_tool_result(result: dict[str, Any], tool_name: str) -> str:
             {key: item[key] for key in dish_fields if key in item}
             for item in dishes[:20] if isinstance(item, dict)
         ]
-    elif tool_name in {"view_cart", "add_to_cart", "add_items_to_cart", "update_cart_quantity", "remove_cart_item", "replace_cart_item"}:
+    elif tool_name == "search_dishes":
+        dish_fields = {"dish_id", "restaurant_id", "name", "restaurant_name", "city", "cuisine",
+                       "dietary_type", "jain_friendly", "allergens", "price", "rating", "eta_minutes"}
+        safe = {key: result[key] for key in ("query", "city", "max_price", "total", "complete", "offset", "message") if key in result}
+        for key in ("matches", "alternatives"):
+            values = result.get(key, [])
+            safe[key] = [{field: item[field] for field in dish_fields if field in item}
+                         for item in values[:10] if isinstance(item, dict)] if isinstance(values, list) else []
+    elif tool_name in {"view_cart", "add_to_cart", "add_items_to_cart", "update_cart_quantity", "remove_cart_item", "clear_cart", "replace_cart_item"}:
         cart = result.get("cart")
         safe = {"cart": None}
         if isinstance(cart, dict):

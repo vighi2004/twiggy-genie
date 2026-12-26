@@ -60,8 +60,14 @@ async def authenticated_principal(request: Request) -> AuthenticatedPrincipal:
     user_id = user.get("_id", user.get("id"))
     if not isinstance(user_id, str) or not user_id:
         raise _HttpAuthError(502, "INVALID_BACKEND_RESPONSE", "Authentication service returned an invalid profile.")
-    return AuthenticatedPrincipal(user_id=user_id, dietary_preference="", access_token=token,
-                                  backend_client=request.app.state.backend_api_client)
+    allergens = user.get("allergens", [])
+    return AuthenticatedPrincipal(
+        user_id=user_id, dietary_preference=user.get("dietaryPreference", ""), access_token=token,
+        backend_client=request.app.state.backend_api_client,
+        city=user.get("city") if isinstance(user.get("city"), str) else None,
+        allergens=tuple(value for value in allergens if isinstance(value, str)) if isinstance(allergens, list) else (),
+        default_budget=user.get("defaultBudget") if isinstance(user.get("defaultBudget"), int) else None,
+    )
 
 
 class _HttpAuthError(Exception):
@@ -84,11 +90,19 @@ def _turn_body(result) -> dict:
             "pending_confirmation": result.pending_confirmation, "order": result.placed_order,
             "tracking": result.tracking_result, "pending_cancellation": result.pending_cancellation,
             "cancellation": result.cancellation_result, "order_choices": result.order_choices,
+            "orders": result.order_history,
             "error_code": result.error_code}
 
 
-def _response_language(request: Request) -> str:
-    return "hi-IN" if request.headers.get("x-genie-response-language", "").strip().lower() == "hi-in" else "en-IN"
+def _response_language(request: Request, message: str = "") -> str:
+    selected = request.headers.get("x-genie-response-language", "").strip().lower()
+    if re.search(r"[\u0900-\u097f]", message):
+        return "hi-IN"
+    if selected in {"hi-in", "hinglish"}:
+        return "hi-IN" if selected == "hi-in" else "hinglish"
+    if re.search(r"\b(?:mujhe|chahiye|chahie|hai|karo|batao|khana|mangwao|mein|mera|meri|kya)\b", message, re.IGNORECASE):
+        return "hinglish"
+    return "en-IN"
 
 
 async def _turn(principal: AuthenticatedPrincipal, manager: ConversationManager,
@@ -101,7 +115,8 @@ async def _turn(principal: AuthenticatedPrincipal, manager: ConversationManager,
             result = await manager.turn(authenticated_owner_id=principal.user_id,
                                         conversation_id=conversation_id, text=message,
                                         personalization_summary=preference_summary,
-                                        response_language_hint=response_language_hint)
+                                        response_language_hint=response_language_hint,
+                                        profile_context=principal.profile_context)
     except ConversationNotFoundError:
         return _error(404, "CONVERSATION_NOT_FOUND", "Conversation not found for this user.")
     except ConversationPendingError as error:
@@ -170,6 +185,7 @@ async def _run_stream_turn(record: dict, principal: AuthenticatedPrincipal, mana
                                         text=message,
                                         personalization_summary=preference_summary,
                                         response_language_hint=response_language_hint,
+                                        profile_context=principal.profile_context,
                                         event_callback=lambda name, data: _publish(record, name, data))
         body = _turn_body(result)
         if result.pending_confirmation or result.pending_cancellation:
@@ -214,7 +230,7 @@ async def _stream_chat(body: StreamMessageInput, request: Request, principal: Au
     except ValueError:
         return _error(400, "INVALID_REQUEST_ID", "A UUID request_id is required.")
     key = f"{principal.user_id}:{request_id}"
-    response_language_hint = _response_language(request)
+    response_language_hint = _response_language(request, body.message)
     fingerprint = hashlib.sha256(f"{conversation_id or ''}\0{body.message}\0{response_language_hint}".encode()).hexdigest()
     records = _stream_records(request)
     record = records.get(key)

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node tests/database.test.js && node tests/catalogModels.test.js && node tests/cartModels.test.js && node tests/cartEligibility.test.js && node tests/orderPreview.test.js && node tests/orderPlacement.test.js && node tests/orderLifecycle.test.js && node tests/groupOrder.test.js && node tests/groupRoutes.integration.test.js && node tests/orderPreferences.test.js && node tests/timeAwareRecommendations.test.js && node tests/orderSse.integration.test.js && node tests/auth.test.js && node tests/catalogApi.test.js",
+    "test": "node tests/database.test.js && node tests/catalogModels.test.js && node tests/cartModels.test.js && node tests/cartEligibility.test.js && node tests/orderPreview.test.js && node tests/orderPlacement.test.js && node tests/orderLifecycle.test.js && node tests/groupOrder.test.js && node tests/groupRoutes.integration.test.js && node tests/orderPreferences.test.js && node tests/timeAwareRecommendations.test.js && node tests/dishSearch.test.js && node tests/dishSearchDataset.test.js && node tests/orderSse.integration.test.js && node tests/auth.test.js && node tests/catalogApi.test.js",
     "test:atlas": "node tests/atlas.integration.test.js",
     "seed": "node scripts/seed.js"
   },

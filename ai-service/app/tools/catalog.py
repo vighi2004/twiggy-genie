@@ -93,6 +93,38 @@ class GetMenuOutput(BaseModel):
     error: ToolError | None = None
 
 
+class DishSearchResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dish_id: str
+    restaurant_id: str
+    name: str
+    restaurant_name: str
+    city: str
+    cuisine: str
+    dietary_type: str
+    jain_friendly: bool
+    allergens: list[str]
+    price: int
+    rating: float
+    eta_minutes: int | None
+
+
+class SearchDishesOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str
+    city: str
+    max_price: int
+    matches: list[DishSearchResult]
+    alternatives: list[DishSearchResult]
+    total: int
+    complete: bool
+    offset: int = 0
+    message: str | None = None
+    error: ToolError | None = None
+
+
 def _restaurant_result(item: dict) -> RestaurantResult:
     return RestaurantResult(
         restaurant_id=item["id"],
@@ -137,6 +169,79 @@ def _menu_dish(item: dict) -> MenuDish:
         travel_minutes=item.get("travelMinutes"),
         eta_minutes=item.get("etaMinutes"),
     )
+
+
+def _dish_search_result(item: dict) -> DishSearchResult:
+    return DishSearchResult(
+        dish_id=item["id"], restaurant_id=item["restaurant_id"], name=item["name"],
+        restaurant_name=item["restaurant_name"], city=item["city"], cuisine=item["cuisine"],
+        dietary_type=item["veg_type"], jain_friendly=item["jain_friendly"],
+        allergens=item.get("allergens", []), price=item["price"], rating=item["rating"],
+        eta_minutes=item["eta_minutes"],
+    )
+
+
+@mcp_server.tool(
+    name="search_dishes",
+    description=(
+        "Search current eligible dishes by food name or meal period across the authenticated user's saved city. "
+        "The backend enforces saved dietary, allergen, budget, city, restaurant-open and current-price rules. "
+        "Use for a clear dish request or meal recommendation, especially with a price limit; preserve meal_period when supplied. "
+        "Dinner results prioritize current eligible main-course dishes and exclude dessert-only matches. Results include canonical IDs, restaurant, price and ETA. "
+        "A complete zero-result response is authoritative; alternatives are suggestions only and never change the cart."
+    ),
+    structured_output=True,
+)
+async def search_dishes(
+    query: str,
+    original_query: str | None = None,
+    city: str | None = None,
+    max_price: int | None = None,
+    meal_period: Literal["breakfast", "lunch", "evening_snack", "dinner", "late_night", "main_course", "dessert", "beverage"] | None = None,
+    limit: int = 10,
+    offset: int = 0,
+    sort: Literal["price", "rating", "eta"] = "rating",
+) -> SearchDishesOutput:
+    if not query.strip() or len(query.strip()) > 100:
+        return _dish_search_error(query[:100], "INVALID_FILTER", "query must contain 1 to 100 characters.")
+    if city is not None and city not in SUPPORTED_CITIES:
+        return _dish_search_error(query.strip(), "INVALID_FILTER", "city is unsupported.")
+    if max_price is not None and max_price < 1:
+        return _dish_search_error(query.strip(), "INVALID_FILTER", "max_price must be a positive integer.")
+    if not 1 <= limit <= 20:
+        return _dish_search_error(query.strip(), "INVALID_PAGINATION", "limit must be between 1 and 20.")
+    if not 0 <= offset <= 3000:
+        return _dish_search_error(query.strip(), "INVALID_PAGINATION", "offset must be between 0 and 3000.")
+    if original_query is not None and (not original_query.strip() or len(original_query.strip()) > 100):
+        return _dish_search_error(query.strip(), "INVALID_FILTER", "original_query must contain 1 to 100 characters.")
+    principal = get_current_principal()
+    params = {"query": query.strip(), "limit": limit, "offset": offset, "sort": sort}
+    if original_query is not None:
+        params["original_query"] = original_query.strip()
+    if city is not None:
+        params["city"] = city
+    if max_price is not None:
+        params["max_price"] = max_price
+    if meal_period is not None:
+        params["meal_period"] = meal_period
+    try:
+        result = await backend_request("GET", "/api/dishes/search", params=params)
+        return SearchDishesOutput(
+            query=result["query"], city=result["city"], max_price=result["max_price"],
+            matches=[_dish_search_result(item) for item in result.get("matches", [])],
+            alternatives=[_dish_search_result(item) for item in result.get("alternatives", [])],
+            total=result["total"], complete=result["complete"], offset=result.get("offset", offset),
+            message=result.get("message"),
+        )
+    except BackendApiError as error:
+        return _dish_search_error(query.strip(), error.code, error.message)
+    except (KeyError, TypeError, ValueError):
+        return _dish_search_error(query.strip(), "INVALID_BACKEND_RESPONSE", "The catalog API returned an invalid response.")
+
+
+def _dish_search_error(query: str, code: str, message: str) -> SearchDishesOutput:
+    return SearchDishesOutput(query=query, city="", max_price=0, matches=[], alternatives=[], total=0,
+                              complete=False, error=ToolError(code=code, message=message))
 
 
 @mcp_server.tool(

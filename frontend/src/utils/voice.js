@@ -66,7 +66,9 @@ export function claimAutoReadResponse({ requestId, conversationId, voiceOriginat
 export function startSpeechOutput(text, { scope = globalThis, language = 'en-IN', onEnd, onError } = {}) {
   if (!isSpeechSynthesisSupported(scope)) return { supported: false, stop() {} };
   const utterance = new scope.SpeechSynthesisUtterance(String(text || ''));
-  utterance.lang = language === 'hi-IN' ? 'hi-IN' : 'en-IN';
+  const responseText = String(text || '');
+  const responseLanguage = /[\u0900-\u097f]/u.test(responseText) ? 'hi-IN' : language;
+  utterance.lang = responseLanguage === 'hi-IN' ? 'hi-IN' : 'en-IN';
   utterance.onend = () => onEnd?.();
   utterance.onerror = (event) => onError?.(event?.error === 'not-allowed'
     ? 'The browser blocked automatic speech. Tap Read aloud to play this response.'

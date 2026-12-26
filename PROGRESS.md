@@ -399,3 +399,96 @@ Verification: frontend `npm test` passed; undefined-reference check covered 44 s
 - Historical repository commits cover Dec 21-25 (five days). Public visibility/live URL were not verified. Root README is only 14 bytes; competition deadline text conflicts (public rules page Dec 26, repository docs Dec 27); owner must verify portal. Current checkout is dirty.
 
 Verification performed after the audit change: backend `npm test` passed (the configured full suite); AI service `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short` passed **114**; frontend `npm test` passed including undefined-reference checks over 44 files; `npm run build` passed (Vite 7.3.8, 2,052 modules). The initial sandboxed frontend invocation stopped at esbuild `spawn EPERM`; rerun with approved process access passed. Evaluation-focused run passed 22 tests and six-intent dry-run mapped all six with no API/model/commerce request. `git diff --check` passed with existing LF/CRLF conversion notices. No live Groq or Atlas deployment benchmark was run. **Not deployment-ready** until README/submission materials, public runtime verification, owner-reviewed clean commit, and a current-code live pilot are complete.
+
+
+## 2026-12-25 - Genie discovery responsiveness and profile routing
+
+- Confirmed causes: Devanagari requests missed the Latin-oriented discovery classifier; the graph did not give the model an allowlisted authenticated profile summary; named dish searches had no direct catalog tool and broad restaurant search only progressed to a menu when one restaurant was selected; deterministic stop text was English; and nested tool lifecycle callbacks did not reliably receive the graph runnable config / model end handling covered only one callback hook.
+- Added authenticated `GET /api/dishes/search` plus additive MCP `search_dishes`. Saved city, diet, allergens and budget are applied by Express, restaurants must be open now in Asia/Kolkata, explicit price caps cannot exceed saved budget, and prices/ETA come from current catalog data. The existing eight mandatory MCP contracts and mutation/approval gates are unchanged. Clear dish requests route directly to this read and return up to three grounded matches; confirmed complete no-match results are distinct from incomplete searches.
+- Added English, Hinglish and Devanagari dish/price routing, compact profile context, deterministic localized catalog and stop responses, and Hindi speech selection when final response text uses Devanagari. Corrected per-operation callback duration capture and callback config propagation. Production defaults remain pacing 0, 8 model iterations and 2 attempts; evaluation overrides are explicit.
+- Evidence: focused backend and AI regressions cover saved profile filters, price caps, current opening, language extraction, complete/incomplete distinction, one-call deterministic routing, profile context, errors, config and individual duration spans. Full suite outcomes are recorded below after completion. No live Groq call.
+- Remaining limitations: Devanagari-to-English catalog transliteration is heuristic; a catalog dish with irregular spelling may not match. No live deployed catalog or browser manual run was performed. The reported 215.9s request has no per-attempt artifact, so exact active versus artificial pacing time remains unverified.
+
+Normal-mode AI service startup (PowerShell):
+```powershell
+Set-Location C:\Users\vighn\OneDrive\Desktop\VighneshTakke\Twiggy\ai-service
+$env:LLM_TEST_ATTEMPT_PACING_SECONDS = '0'
+$env:AGENT_MAX_MODEL_ITERATIONS = '8'
+$env:LLM_MAX_ATTEMPTS = '2'
+.\.venv\Scripts\python.exe -m app.run
+```
+
+
+Verification for the 2026-12-25 discovery change: `ai-service/.venv/Scripts/python.exe -m pytest -p no:cacheprovider` passed (124 tests); `backend/npm test` passed including `tests/dishSearch.test.js`; `frontend/npm test` passed including the undefined-identifier check over 44 source files; `frontend/npm run build` passed with Vite 7.3.8 (2,052 modules); `git diff --check` passed. No live Groq request was made. First frontend invocations inside the restricted process sandbox returned `spawn EPERM`; the requested commands were rerun with approved process access and passed.
+
+
+## 2026-12-25 - #73.1 New Chat activity isolation
+
+- After a successful reset, clear conversation messages/catalog, approval state, draft and request errors, speech-recognition error state, live activity and timers, stream request identity, and auto-read deduplication IDs.
+- Stop playback and abort/invalidate recognition. Use a generation plus request-ID gate on all SSE callbacks, so events arriving late from the prior conversation are ignored. Empty Live Activity is hidden; the chat pane returns to scrollTop 0.
+- The reset remains disabled and handler-blocked while a request, order approval, or cancellation approval is active. It does not clear the authenticated cart or saved voice/personalization/profile preferences.
+- Regression evidence: frontend suite covers successful and blocked reset state, stale stream isolation, preserved account preferences/cart, and hidden empty panel. `npm test` passed (undefined check: 45 source files); Vite production build passed (2,053 modules).
+- No live provider requests. No browser-level manual test was run.
+
+
+## 2026-12-25 - Cuisine-specific representative restaurant imagery
+
+- Confirmed `dataset/restaurants.json` has no restaurant photo/image fields. Its complete cuisine set is Biryani, Chinese, Desserts, Healthy, North Indian, Seafood, South Indian, and Street Food.
+- Added original local optimized WebP imagery for Chinese, Healthy, Seafood, and Street Food, and reused the existing homepage Biryani, dessert, dosa, paneer, and thali WebPs for the other categories. A normalized cuisine map covers every dataset value, hashes canonical restaurant IDs for North Indian image variety, and falls back to the existing thali image for unknown categories.
+- Home meal-period picks, restaurant listings, and restaurant detail headers use the shared lazy-loaded image component with descriptive alt text and the visible disclosure `Representative image - not this restaurant`. Image containers preserve stable aspect/height and use local assets only.
+- Verification: full frontend `npm test` passed, including undefined JSX/identifier checking and dataset-backed coverage for every cuisine, WebP signatures/size, stable selection, unknown fallback, Home picks, and restaurant cards. `npm run build` passed with Vite 7.3.8 (2,054 modules). No live Groq calls.
+
+
+## 2026-12-25 - Genie final manual QA fixes
+
+- Fixed stuck New Chat/Speak controls: successful handling previously cleared the SSE event gate before `finally` checked ownership. Completion now releases the busy state only when that request generation still owns it. Terminal `final_response` resolves the reader immediately; an eight-minute client timeout aborts stalled streams. Retries retain the same request ID and server replay protection. Stale request generations cannot clear a newer request's busy state.
+- Added `meal_period` to the additive `search_dishes` MCP input. English, Hinglish, and Hindi broad dinner requests route directly to authenticated dish search. Dinner catalog results and fallback alternatives use a bounded main-course name category filter; dessert-only dishes are excluded. Saved profile, open-hour, city, allergen, diet, and price checks remain on the backend.
+- Completed deterministic client error localization for English, Hindi, and Hinglish. Existing authenticated profile defaults, direct read routing/repeat suppression, localized agent fallbacks, accurate per-operation durations, and New Chat activity isolation remain covered by the suites.
+- Production configuration checked from local service settings: pacing 0, model iterations 8, attempts 2, request deadline 45 seconds. `ai-service/.env` contains no evaluation overrides. The reported 215.9 seconds included the provided 65-second artificial attempt pacing and is not evidence of normal-mode latency; no live provider request was made.
+- Verification: full AI pytest passed (127); backend `npm test` passed; frontend `npm test` and undefined-identifier checks passed; Vite 7.3.8 production build passed (2,054 modules).
+
+
+| 2026-12-26 | Critical Genie commerce routing and HITL audit | Confirmed broad discovery routing could intercept explicit cart checkout/history, frontend direct checkout/latest-order branches bypassed the graph's MCP trace, and cancelled order history failed the strict AI output schema because canonical null ETA was declared non-nullable. Fixed intent precedence and deterministic existing-cart `view_cart` ? `preview_order` routing into the existing persisted interrupt; removed the frontend bypass; made owner-scoped order history structured with canonical details and tracking links; matched explicit IDs only against owner records; and kept cart mutations gated by a current-turn cart read. Menu service now enforces saved city, budget, diet, allergens and current restaurant availability/open-hours consistently with dish search. Independent requests clear stale catalog context while known follow-ups retain it. No mandatory MCP tool names/contracts or HITL architecture were replaced. | AI `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider`: 141 passed. Backend `npm test`: passed, including menu-versus-agent eligibility parity and menu opening-hour gates. Frontend `npm test`: passed including undefined-identifier checks over 47 files, localized order-history rendering and tracking link. `npm run build`: passed (Vite 7.3.8, 2,054 modules). `git diff --check`: see final verification. No live Groq calls. | No live Atlas/remote MCP or owner browser session was run. Restaurant course metadata remains absent; meal suitability remains a bounded name heuristic. Historical evaluation artifacts were not modified. |
+
+# 2026-12-26 — Genie recommendation and discovery audit follow-up
+
+- Root-cause findings: direct dish lookup previously passed extracted natural-language qualifiers as literal catalog substrings; broad hunger/“something to eat” prompts did not reliably enter dish discovery; `main course` was not a supported category; and dinner's name heuristic included idli/dosa/sambar/paratha, allowing breakfast-like results. Catalog searches correctly enforce saved city, current profile budget, diet/allergens and IST opening hours, so a dish visible in a different city, or before that restaurant opens, is not eligible.
+- Fixed generic hunger routing, compact restriction/category extraction, an additive `main_course` search period, common catalog spelling normalization, and dinner exclusions for common breakfast-only names. Preserved canonical search results and current-turn cart grounding. Explicit browse requests remain read-only; order placement and cancellation approval gates were unchanged.
+- Controlled regressions cover generic broad search, ₹2,000 main courses, Jeera Rice and Pani Puri exact queries, transliterated Dal Tadka with a matching fixture record, allergens, closed restaurants, dinner relevance and menu/Search eligibility. Full verification is in the latest AI usage log entry.
+- Offline supplied-catalog candidate counts (dataset snapshot, not a live MongoDB query): Pune vegetarian profile, no allergens, ₹2,000, 17:30 IST: 20 city restaurants → 19 `is_open` → 19 open by hours → 475 dishes → 365 veg → 365 allergen-safe → 365 within budget → 6 exact Jeera Rice records. Mumbai vegetarian profile, no allergens, ₹2,000, 18:00 IST: 20 → 18 → 18 → 450 → 276 → 276 → 276 → 2 exact Pani Puri records. With gluten excluded, the final Pani Puri count is 0. This explains valid city/hour/allergen no-matches and confirms these records exist in the supplied dataset.
+- Not live verified: MongoDB Atlas, deployed MCP, browser manual flow, or provider behavior. No live Groq calls.
+
+### #73.6B structured cart selection reliability (2026-12-26)
+
+- Added checkpoint-compatible Pydantic pending cart state with grounded numbered candidates, quantity, optional restaurant/price constraints, clarification status, canonical IDs and expiry. Older checkpoints without these fields continue to load.
+- Supported explicit add requests and active option replies resolve before discovery/model routing. Catalog lookup and cart reads/mutations remain on authenticated MCP. Ambiguous `Add one` preserves state without mutation. Restaurant mismatch is clarified rather than silently substituted.
+- Added parser/expiry tests and a multi-turn graph-to-real-MCP-HTTP regression asserting tool trace and offline backend cart mutation.
+- Verification: AI service full suite passed 153 tests; backend `npm test` passed; frontend `npm test` passed (undefined check covered 47 files); frontend `npm run build` passed (Vite 7.3.8); `git diff --check` passed. No live Groq, browser or deployed service verification.
+- Coverage limit: the new end-to-end fixture directly covers biryani variant ambiguity and option 2. The broader Hindi, changed-price/availability and cart-edit matrix is not fully reproduced by this new fixture; existing tests cover prior safety and checkout guards.
+
+### #73.6C deterministic cart operations and language parity (2026-12-26)
+
+- Extended existing pending cart state for inspect, absolute quantity, increment, item removal and clear-cart. These operations read current authenticated cart state first and use existing guarded MCP mutations. Ambiguous multi-item references persist a numbered clarification; increment and absolute quantity are kept distinct.
+- Added one bounded Unicode-normalizing layer for English/Hindi/Hinglish cart phrases. The exact Hindi recommendation -> first displayed option request now resolves the saved canonical ID and mutates through MCP; equivalent Hinglish is covered end to end.
+- Cart inspection formats authoritative item names, quantities, unit prices, line totals and total without an LLM. Empty and nonempty reads are localized and work with a provider stub that raises on any model call.
+- Token investigation: the reported message was the local pre-request TPM reservation guard (`advertised TPM < input budget + output reservation`), not a confirmed provider HTTP 429 or daily quota. The limit guard remains unchanged; deterministic cart routes avoid unnecessary provider dependence. Genuine provider-window messages are localized.
+- Verification: AI full suite `python -m pytest -q -p no:cacheprovider --tb=short` passed **154 tests**; backend `npm test` passed; frontend `npm test` passed; frontend production build passed (Vite 7.3.8); `git diff --check` passed. The connected fixture asserted actual MCP calls and offline cart persistence. No live Groq, Atlas or browser verification.
+
+## #73.6D discovery, relevance and language refinement (2026-12-26)
+
+Implemented focused discovery refinements while retaining the structured cart and approval paths: meal-aware catalog filters before result limits; all currently open eligible restaurants in the authenticated city are included in dish search; explicit named dishes are independent of IST meal ranking; known aliases and bounded fuzzy spelling support; distinct dish families for broad recommendation ranking; restaurant/dish separation; per-turn response-language selection; scoped `card` speech correction; and meal-specific no-match formatting. Added backend, graph, cart parser, and frontend regression assertions. The supplied dataset has no explicit course tags, and beverage name coverage is limited; meal matching remains a documented name heuristic. No live Groq, Atlas, deployed MCP, or browser verification was performed.
+
+Verification: full AI offline suite: `ai-service/.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short` - 163 passed in 293.64s. Backend `npm test` passed. Frontend `npm test` passed. Frontend `npm run build` passed (2,054 modules). `git diff --check` passed; only existing LF/CRLF notices.
+
+## #73.6E-B multilingual catalog normalization and accurate listing (2026-12-26)
+
+Implemented catalog-word aliases plus bounded catalog-backed phonetic resolution for unresolved multiword spellings. The graph preserves the extracted original Hindi phrase in the internal `search_dishes` call. Express resolves only a unique catalog dish family and reapplies current authenticated city, open-hour, dietary, allergen, and budget filters; unresolved or ambiguous spellings have a distinct response code. Named list requests route to dish search. Additive `offset` pagination uses stable rating/price/ETA plus canonical ID order; checkpointed search context preserves query and constraints, and ?show more? advances by three actually displayed records. Replies report eligible dish-record totals and displayed range without changing `complete` semantics. Single-word category searches order one record per dish family before additional variants; specific multiword searches retain every eligible variant. Speech ?second to card? repair is enabled only when the second option was in the displayed list. Increment feedback distinguishes one added from resulting quantity and uses the backend line total.
+
+Dataset-backed checks use the original JSON fixture and a fixed 19:00 IST clock. They cover Hindi Paneer Biryani (18 Mumbai records, including D2894/D2890), dairy/tree-nut exclusions, Hindi/English Lemon Rice parity, Pune Jeera Rice versus its genuine Mumbai absence, Mumbai Gulab Jamun absence, representative snack/main/dessert queries, and non-overlapping biryani pages. The source dataset has zero beverage-name records; that is asserted as a catalog no-match rather than a fabricated positive. Verification: full AI offline suite passed (178 tests); backend `npm test` passed including original-dataset search tests; frontend `npm test` passed; frontend `npm run build` passed (2,054 modules); `git diff --check` passed after documentation updates. No live Groq, browser, or deployed-service verification. No live Groq call, database write, commit, or deployment.
+
+
+## #73.6F generalized cart command normalization (2026-12-26)
+
+- Extended shared operation parsing for combined increment amount, displayed option reference, and dish name; named increment targets no longer retain the word "quantity". A successful cart add/update retains a small canonical last-item reference for unqualified follow-up increments.
+- Scoped `card` transcript correction to clear shopping vocabulary, before deterministic route selection; payment-card language is preserved. Discovery option ordinals are resolved against displayed candidates, while cart-item ordinals resolve only against a fresh cart read. Existing guarded MCP mutation and authoritative cart-result formatting remain in use.
+- Verification: full AI suite passed (179 tests), backend `npm test` passed, frontend `npm test` passed, frontend `npm run build` passed (2,054 modules), and `git diff --check` passed. The frontend test/build needed the already-authorized outside-sandbox rerun after an initial esbuild `spawn EPERM`. No live Groq request, commit, or deployment was made.
